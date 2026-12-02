@@ -228,8 +228,9 @@ built-in runs had 20 to 30 notes edited since, which changes nothing here.
 
 The vaults and qmd indexes are as in `docs/embedding-cache.md`. Run qmd jobs one at a
 time: two at once, or qmd next to Ollama, can abort in `ggml_metal_synchronize`, and one
-failed search makes `kbx suggest` skip `qmd_knn` altogether. Finished searches stay in
-the search cache, so running again carries on.
+failed search costs `qmd_knn` that note's pairs, and `kbx suggest` says how many failed.
+Only three failures in a row stop it. Finished searches stay in the search cache, so
+running again carries on.
 
 ```sh
 # Fixture, with each backend, in an empty folder each.
