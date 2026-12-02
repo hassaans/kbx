@@ -887,3 +887,84 @@ fn a_narrowed_run_takes_out_only_old_scale_pairs_it_covered() {
     suggest_and_store(&setup, Some(&["alias_cooccur"]), None);
     assert!(old(&setup).is_empty());
 }
+
+/// Every row of `table`, each column as `rusqlite` reads it, in rowid order.
+fn table(graph: &Graph, table: &str) -> Vec<String> {
+    let connection = graph.connection();
+    let sql = format!("SELECT * FROM {table} ORDER BY rowid");
+    let mut statement = connection.prepare(&sql).unwrap();
+    let columns = statement.column_count();
+    let rows = statement
+        .query_map([], |row| {
+            let values = (0..columns).map(|i| format!("{:?}", row.get_ref(i).unwrap()));
+            Ok(values.collect::<Vec<_>>().join("|"))
+        })
+        .unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+#[test]
+fn a_run_ranks_judged_old_scale_pairs_below_every_new_scale_pair() {
+    let setup = Setup::new();
+    // As a judged 0.1.4 queue: the judge rejected most old alias pairs and
+    // accepted some, one was deferred, one accepted and held in `.kbx/`. No
+    // generator finds these pairs in the fixture.
+    store_old(&setup, 8, 13, &[]);
+    store_old(&setup, 9, 12, &["common_neighbors"]);
+    store_old(&setup, 8, 15, &[]);
+    store_old(&setup, 9, 16, &[]);
+    let connection = setup.graph.connection();
+    for (src, dst, verdict) in [(8, 13, "reject"), (9, 12, "accept")] {
+        connection
+            .execute(
+                "INSERT INTO verdicts (cid, backend, model, prompt_hash, verdict, rel)
+                 VALUES (?, 'claude-cli', 'm', 'h', ?, 'see_also')",
+                params![cid(&id(src), &id(dst)), verdict],
+            )
+            .unwrap();
+    }
+    connection
+        .execute(
+            "INSERT INTO reviews (src, dst, rel, decision) VALUES (?, ?, 'see_also', 'defer')",
+            [id(16), id(9)],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO accepted (cid, src, dst, rel) VALUES (?, ?, ?, 'see_also')",
+            params![cid(&id(8), &id(15)), id(8), id(15)],
+        )
+        .unwrap();
+    let decisions =
+        |setup: &Setup| ["verdicts", "reviews", "accepted"].map(|name| table(&setup.graph, name));
+    let before = decisions(&setup);
+
+    suggest_and_store(&setup, None, None);
+
+    let queue = Queue::load(&setup.graph, &setup.ontology).unwrap();
+    let pending = pending(&setup);
+    let old = |cid: &str| old_scale(&pending.iter().find(|row| row.0 == cid).unwrap().1);
+    let (olds, news): (Vec<_>, Vec<_>) = queue.items().iter().partition(|item| old(&item.cid));
+    assert_eq!(olds.len(), 4, "every judged, reviewed or held pair stays");
+    assert!(!news.is_empty());
+    let lowest_new = news.iter().map(|item| item.score).fold(f64::MAX, f64::min);
+    for item in &olds {
+        assert!(
+            item.score < lowest_new,
+            "{} at {} outranks a new-scale pair at {lowest_new}",
+            item.cid,
+            item.score
+        );
+    }
+    let first_old = queue
+        .items()
+        .iter()
+        .position(|item| old(&item.cid))
+        .unwrap();
+    assert_eq!(first_old, news.len(), "old-scale pairs come after the rest");
+    assert_eq!(
+        decisions(&setup),
+        before,
+        "no verdict, review or acceptance lost"
+    );
+}
