@@ -282,10 +282,12 @@ fn with_qmd_failing_its_first_search(vault: &Fixture) {
 }
 
 /// The log has none of the query qmd was given, nor a run of five of its words.
+/// Only on Unix does the stand-in keep the query and repeat it.
 fn assert_no_note_text(vault: &Fixture, log: &str) {
-    let Ok(query) = fs::read_to_string(vault.root().join(".kbx/qmd-failed")) else {
+    if cfg!(windows) {
         return;
-    };
+    }
+    let query = fs::read_to_string(vault.root().join(".kbx/qmd-failed")).unwrap();
     assert!(!query.is_empty());
     let words: Vec<&str> = query.split_whitespace().collect();
     for run in words.windows(5) {
