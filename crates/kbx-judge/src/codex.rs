@@ -8,7 +8,8 @@ use tracing::warn;
 
 use crate::ledger::quote;
 use crate::process::{
-    BATCH_TIMEOUT, Finished, PROBE_TIMEOUT, RunError, Workspace, brief, means_logged_out, run,
+    BATCH_TIMEOUT, Finished, PROBE_TIMEOUT, RunError, STDERR_ONLY, Workspace, brief,
+    means_logged_out, run,
 };
 use crate::verdict::{Spend, read_answer};
 use crate::{
@@ -274,7 +275,11 @@ fn read_turn(finished: &Finished) -> Result<Turn, JudgeError> {
     if means_logged_out(message) {
         return Err(JudgeError::NotLoggedIn(ID));
     }
-    Err(JudgeError::Failed(ID, brief(message)))
+    let message = turn
+        .failure
+        .as_deref()
+        .map_or(STDERR_ONLY.to_string(), brief);
+    Err(JudgeError::Failed(ID, message))
 }
 
 fn answer_of(turn: Turn) -> Result<Value, JudgeError> {
@@ -337,6 +342,18 @@ mod tests {
         let error = read_turn(&finished(false, refused)).err().unwrap();
         assert!(matches!(error, JudgeError::Failed(..)), "{error}");
         assert!(error.to_string().contains("not supported"));
+    }
+
+    #[test]
+    fn a_failure_with_only_stderr_does_not_repeat_it() {
+        let failed = Finished {
+            success: false,
+            stdout: String::new(),
+            stderr: "Token buckets refill at a steady rate\n".to_string(),
+        };
+        let error = read_turn(&failed).err().unwrap();
+        assert!(matches!(error, JudgeError::Failed(..)), "{error}");
+        assert!(!error.to_string().contains("Token buckets"), "{error}");
     }
 
     #[test]

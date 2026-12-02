@@ -49,7 +49,7 @@ case "$1 $2" in
         exit 1
     fi
     if [ -e "{dir}/refuse-add-$(/usr/bin/basename "$3")" ]; then
-        echo 'no room left' >&2
+        echo "ENOSPC: no space left on device, reading $3/$(/bin/ls "$3" | /usr/bin/head -1): $(/bin/cat "$3"/*.md 2>/dev/null | /usr/bin/tail -1)" >&2
         exit 1
     fi
     ;;
@@ -404,6 +404,34 @@ fn a_failed_refresh_warns_and_the_search_still_runs() {
         stderr(&output)
     );
     assert!(!calls_of(&vault, "query").is_empty());
+}
+
+#[test]
+fn a_failed_refresh_names_the_step_and_not_the_notes_qmd_named() {
+    for step in ["update", "embed"] {
+        let vault = two_scopes("[]");
+        vault.ok(&["init", "--search", "qmd"]);
+        vault.ok(&["index"]);
+        let dir = vault.path.dir().display().to_string();
+        vault.path.tool(
+            "qmd",
+            &format!(
+                "echo \"$*\" >> '{dir}/calls'\n\
+                 case \"$3\" in {step}) \
+                 echo 'Error embedding \"Note 1\" chunk 0: Token buckets.' >&2; \
+                 echo 'FATAL ERROR: JavaScript heap out of memory' >&2; exit 134 ;; \
+                 status) echo 'Embedding: m' ;; query) echo '[]' ;; esac"
+            ),
+        );
+        let output = vault.kbx(&["suggest", "--embed", "wait"]);
+        let log = stderr(&output);
+        assert!(output.status.success(), "{log}");
+        assert!(log.contains(&format!("qmd {step}")), "{log}");
+        assert!(log.contains("134"), "{log}");
+        assert!(log.contains("out of memory"), "{log}");
+        assert!(!log.contains("Token buckets"), "repeats a note: {log}");
+        assert!(!log.contains("Note 1"), "repeats a title: {log}");
+    }
 }
 
 #[test]
@@ -847,7 +875,11 @@ fn a_failed_add_goes_on_to_the_rest_and_leaves_nothing_behind() {
     assert!(!stdout(&output).contains("created qmd collection team-a"));
     let warning = stderr(&output);
     assert!(warning.contains("team-a"), "{warning}");
-    assert!(warning.contains("no room left"), "{warning}");
+    assert!(warning.contains("disk is full"), "{warning}");
+    assert!(
+        !warning.contains("Token buckets"),
+        "repeats the note: {warning}"
+    );
     assert!(warning.contains("kbx doctor --fix"), "{warning}");
 
     allow(&vault, "refuse-add-team-a");
@@ -912,7 +944,7 @@ fn a_failed_replacement_keeps_the_old_collection_and_the_loop_goes_on() {
     assert!(collection.contains("team-a"), "{collection}");
     assert!(collection.contains("narrowed team-b"), "{collection}");
     assert!(
-        stderr(&output).contains("no room left"),
+        stderr(&output).contains("disk is full"),
         "{}",
         stderr(&output)
     );

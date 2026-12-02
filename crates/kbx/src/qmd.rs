@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 use kbx_core::{Exclusions, MAX_MASK, Project, canonical_path, find_on_path};
+use kbx_gen::qmd_failure;
 use tracing::info;
 
 use crate::embedding::{Backlog, Coverage};
@@ -88,9 +89,20 @@ fn run(project: &Project, args: &[&str]) -> Result<Output, String> {
         .map_err(|error| format!("could not run {}: {error}", bin.display()))
 }
 
+/// Why a step that never reads a note failed, with what qmd said: names of
+/// collections and folders, not note text.
 fn failure(output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     format!("{} {}", output.status, stderr.trim())
+}
+
+/// Why a step that reads notes failed, which leaves out what qmd said.
+fn reading_failure(command: &str, output: &Output) -> String {
+    qmd_failure(
+        command,
+        output.status,
+        &String::from_utf8_lossy(&output.stderr),
+    )
 }
 
 /// What it takes to bring qmd's collections in line with the plan.
@@ -300,7 +312,8 @@ fn add_collection(
         return Ok(!exists);
     }
     let _ = remove_collection(project, name);
-    Err(failure(&output))
+    // qmd reads the folder's notes as it adds it.
+    Err(reading_failure("collection add", &output))
 }
 
 /// The name to read a replacement of `name` under, which no planned collection
@@ -457,7 +470,7 @@ fn refresh(project: &Project, step: &str) -> Result<(), String> {
     info!("running qmd {step}");
     let output = run(project, &[step])?;
     if !output.status.success() {
-        return Err(format!("qmd {step}: {}", failure(&output)));
+        return Err(reading_failure(step, &output));
     }
     Ok(())
 }

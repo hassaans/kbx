@@ -43,7 +43,7 @@ pub use pipeline::{
 };
 pub use prior::TypePairPrior;
 pub use schema::SchemaGap;
-pub use search::{Hit, QmdSearch, Query, Search, SearchError};
+pub use search::{Hit, QmdSearch, Query, Search, SearchError, qmd_failure};
 pub use sections::{forget_sections, place_sections};
 pub use structure::{AdamicAdar, CommonNeighbors, TwoHopBridge};
 
@@ -117,12 +117,14 @@ pub enum GenError {
     #[error(transparent)]
     Search(#[from] SearchError),
     /// Every search a generator ran failed, `error` the last of them.
-    #[error("{failed} of {searches} searches failed: {error}")]
+    #[error("{failed} of {searches} searches failed; the last, for {note}: {error}")]
     Searches {
         /// How many failed.
         failed: usize,
         /// How many ran.
         searches: usize,
+        /// The path of the note the last one searched for.
+        note: String,
         /// Why the last one failed.
         error: SearchError,
     },

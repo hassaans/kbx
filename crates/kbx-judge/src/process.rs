@@ -122,6 +122,12 @@ pub(crate) fn means_logged_out(message: &str) -> bool {
     .any(|phrase| message.contains(phrase))
 }
 
+/// What a backend that failed with nothing but stderr is reported with. Its
+/// stderr isn't repeated: a CLI can echo its prompt there, and the prompt
+/// holds excerpts of notes.
+pub(crate) const STDERR_ONLY: &str = "it failed without an error message kbx can repeat; \
+                                       run it by hand to see why";
+
 /// The first line of a backend's message, kept short.
 pub(crate) fn brief(message: &str) -> String {
     let line = message.lines().map(str::trim).find(|l| !l.is_empty());

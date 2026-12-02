@@ -9,7 +9,8 @@ use tracing::warn;
 
 use crate::ledger::quote;
 use crate::process::{
-    BATCH_TIMEOUT, Finished, PROBE_TIMEOUT, RunError, Workspace, brief, means_logged_out, run,
+    BATCH_TIMEOUT, Finished, PROBE_TIMEOUT, RunError, STDERR_ONLY, Workspace, brief,
+    means_logged_out, run,
 };
 use crate::verdict::{Spend, read_answer};
 use crate::{
@@ -256,7 +257,8 @@ fn read_response(finished: &Finished) -> Result<Response, JudgeError> {
     if status == Some(401) || means_logged_out(message) {
         return Err(JudgeError::NotLoggedIn(ID));
     }
-    Err(JudgeError::Failed(ID, brief(message)))
+    let message = reported.map_or(STDERR_ONLY.to_string(), brief);
+    Err(JudgeError::Failed(ID, message))
 }
 
 #[cfg(test)]
@@ -307,6 +309,14 @@ mod tests {
         let error = read_response(&finished(true, stdout, "")).err().unwrap();
         assert!(matches!(error, JudgeError::Failed(..)), "{error}");
         assert!(error.to_string().contains("Rate limited"));
+    }
+
+    #[test]
+    fn a_failure_with_only_stderr_does_not_repeat_it() {
+        let stderr = "Error: could not judge \"Token buckets refill at a steady rate\"";
+        let error = read_response(&finished(false, "", stderr)).err().unwrap();
+        assert!(matches!(error, JudgeError::Failed(..)), "{error}");
+        assert!(!error.to_string().contains("Token buckets"), "{error}");
     }
 
     #[test]

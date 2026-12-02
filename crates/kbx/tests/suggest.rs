@@ -243,26 +243,57 @@ fn without_qmd_the_other_generators_still_run_and_it_says_so() {
     assert!(!candidates(&vault).is_empty());
 }
 
-/// Like [`with_fake_qmd`], but the first search runs out of memory.
-fn with_qmd_failing_its_first_search(vault: &Fixture) {
+/// Like [`with_fake_qmd`], but the first search, or with `every` each one,
+/// runs out of memory. On Unix it repeats its arguments first, the query among
+/// them, as `qmd query` does, and keeps the query in `.kbx/qmd-failed`.
+fn with_qmd_failing(vault: &Fixture, every: bool) {
     with_fake_qmd(vault);
     let kbx = vault.root().join(".kbx");
     let (answer, failed) = (kbx.join("qmd-answer.json"), kbx.join("qmd-failed"));
     let (answer, failed) = (answer.display(), failed.display());
     let oom = "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory";
     let script = if cfg!(windows) {
+        let first = match every {
+            true => String::new(),
+            false => format!("if not exist \"{failed}\" "),
+        };
         format!(
-            "if \"%3\"==\"query\" if not exist \"{failed}\" (\
+            "if \"%3\"==\"query\" {first}(\
              type nul > \"{failed}\" & echo {oom} 1>&2 & exit /b 134)\r\n\
              type \"{answer}\""
         )
     } else {
+        let first = match every {
+            true => String::new(),
+            false => format!("&& [ ! -e \"{failed}\" ] "),
+        };
         format!(
-            "if [ \"$3\" = query ] && [ ! -e \"{failed}\" ]; then\n\
-             : > \"{failed}\"; echo '{oom}' >&2; exit 134\nfi\n/bin/cat \"{answer}\""
+            "if [ \"$3\" = query ] {first}; then\n\
+             for a in \"$@\"; do last=$a; done\n\
+             printf '%s' \"$last\" > \"{failed}\"; echo \"$@\" >&2\n\
+             echo '{oom}' >&2; exit 134\nfi\n/bin/cat \"{answer}\""
         )
     };
     vault.path.tool("qmd", &script);
+}
+
+fn with_qmd_failing_its_first_search(vault: &Fixture) {
+    with_qmd_failing(vault, false);
+}
+
+/// The log has none of the query qmd was given, nor a run of five of its words.
+/// Only on Unix does the stand-in keep the query and repeat it.
+fn assert_no_note_text(vault: &Fixture, log: &str) {
+    if cfg!(windows) {
+        return;
+    }
+    let query = fs::read_to_string(vault.root().join(".kbx/qmd-failed")).unwrap();
+    assert!(!query.is_empty());
+    let words: Vec<&str> = query.split_whitespace().collect();
+    for run in words.windows(5) {
+        let run = run.join(" ");
+        assert!(!log.contains(&run), "the log repeats {run:?}: {log}");
+    }
 }
 
 #[test]
@@ -275,12 +306,29 @@ fn a_failed_search_costs_its_own_pairs_and_says_how_many_failed() {
     assert!(!log.contains("skipped"), "{log}");
     assert!(log.contains("1 of "), "{log}");
     assert!(log.contains("searches failed"), "{log}");
+    assert!(log.contains("out of memory"), "{log}");
+    assert!(log.contains("134"), "{log}");
+    assert!(log.contains(".md"), "names the note: {log}");
+    assert_no_note_text(&vault, &log);
     let knn = json!("qmd_knn");
     let found = |row: &Row| row.generators.as_array().unwrap().contains(&knn);
     assert!(
         candidates(&vault).values().any(found),
         "the other searches' pairs are kept"
     );
+}
+
+#[test]
+fn when_every_search_fails_the_error_names_the_note_and_not_its_text() {
+    let vault = indexed();
+    with_qmd_failing(&vault, true);
+    let output = vault.kbx(&["suggest", "--judge", "none", "--generators", "qmd_knn"]);
+    let log = stderr(&output);
+    assert!(!output.status.success(), "{log}");
+    assert!(log.contains("searches failed"), "{log}");
+    assert!(log.contains("out of memory"), "{log}");
+    assert!(log.contains(".md"), "names the note: {log}");
+    assert_no_note_text(&vault, &log);
 }
 
 #[test]
