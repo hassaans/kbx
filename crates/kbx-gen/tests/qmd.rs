@@ -250,30 +250,62 @@ fn hits_outside_the_index_are_dropped() {
     assert!(hits.is_empty(), "{hits:?}");
 }
 
-#[test]
-fn a_failing_qmd_reports_its_stderr() {
-    let vault = Vault::new();
-    let script = if cfg!(windows) {
-        "echo Collection not found: nope 1>&2\r\nexit /b 1"
-    } else {
-        "echo 'Collection not found: nope' >&2; exit 1"
-    };
-    let error = search(&vault, script, &[("nope", "nope")])
-        .search(&Query::Text("anything"), 20)
-        .unwrap_err();
-    assert!(matches!(error, SearchError::Failed(_)), "{error:?}");
-    let error = error.to_string();
-    assert!(error.contains("Collection not found"), "{error}");
-    assert!(error.contains("kbx doctor --fix"), "{error}");
+/// Words from a note, as qmd's own messages repeat them.
+const NOTE_TEXT: &str = "the bucket refills at a steady rate";
+
+fn note_query() -> Query<'static> {
+    Query::Note {
+        note: ID_A,
+        text: NOTE_TEXT,
+    }
 }
 
 #[test]
-fn output_that_is_not_json_is_an_error() {
+fn a_failing_qmd_says_what_kind_of_failure_and_not_what_it_said() {
     let vault = Vault::new();
-    let error = search(&vault, "echo oops", TEAM_X)
-        .search(&Query::Text("anything"), 20)
+    let script = if cfg!(windows) {
+        "echo Collection not found: nope 1>&2\r\necho %* 1>&2\r\nexit /b 1"
+    } else {
+        "echo 'Collection not found: nope' >&2; echo \"$@\" >&2; exit 1"
+    };
+    let error = search(&vault, script, &[("nope", "nope")])
+        .search(&note_query(), 20)
+        .unwrap_err();
+    assert!(matches!(error, SearchError::Failed(_)), "{error:?}");
+    let error = error.to_string();
+    assert!(error.contains("collection"), "{error}");
+    assert!(error.contains("kbx doctor --fix"), "{error}");
+    assert!(!error.contains(NOTE_TEXT), "{error}");
+}
+
+#[test]
+fn a_search_that_runs_out_of_memory_says_so_without_the_query() {
+    let vault = Vault::new();
+    let oom = "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory";
+    let script = if cfg!(windows) {
+        format!("echo %* 1>&2\r\necho {oom} 1>&2\r\nexit /b 134")
+    } else {
+        format!("echo \"$@\" >&2; echo '{oom}' >&2; exit 134")
+    };
+    let error = search(&vault, &script, TEAM_X)
+        .search(&note_query(), 20)
+        .unwrap_err()
+        .to_string();
+    assert!(!error.contains(NOTE_TEXT), "{error}");
+    assert!(!error.contains("steady"), "{error}");
+    assert!(error.contains("134"), "{error}");
+    assert!(error.contains("out of memory"), "{error}");
+}
+
+#[test]
+fn output_that_is_not_json_is_an_error_without_the_output() {
+    let vault = Vault::new();
+    let script = if cfg!(windows) { "echo %*" } else { "echo \"$@\"" };
+    let error = search(&vault, script, TEAM_X)
+        .search(&note_query(), 20)
         .unwrap_err();
     assert!(matches!(error, SearchError::Output(_)), "{error:?}");
+    assert!(!error.to_string().contains(NOTE_TEXT), "{error}");
 }
 
 #[test]

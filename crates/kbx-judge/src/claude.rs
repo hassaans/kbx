@@ -310,6 +310,14 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_with_only_stderr_does_not_repeat_it() {
+        let stderr = "Error: could not judge \"Token buckets refill at a steady rate\"";
+        let error = read_response(&finished(false, "", stderr)).err().unwrap();
+        assert!(matches!(error, JudgeError::Failed(..)), "{error}");
+        assert!(!error.to_string().contains("Token buckets"), "{error}");
+    }
+
+    #[test]
     fn a_failed_call_keeps_what_it_cost() {
         let stdout = r#"{"is_error":true,"result":"Overloaded","total_cost_usd":0.02}"#;
         assert_eq!(reported_cost(&finished(true, stdout, "")), Some(0.02));

@@ -340,6 +340,18 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_with_only_stderr_does_not_repeat_it() {
+        let failed = Finished {
+            success: false,
+            stdout: String::new(),
+            stderr: "Token buckets refill at a steady rate\n".to_string(),
+        };
+        let error = read_turn(&failed).err().unwrap();
+        assert!(matches!(error, JudgeError::Failed(..)), "{error}");
+        assert!(!error.to_string().contains("Token buckets"), "{error}");
+    }
+
+    #[test]
     fn a_retry_that_recovered_is_not_a_failure() {
         let stdout = r#"{"type":"error","message":"Reconnecting... 1/5 (stream closed)"}
 {"type":"item.completed","item":{"type":"agent_message","text":"{}"}}

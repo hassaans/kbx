@@ -809,6 +809,8 @@ fn qmd_knn_fails_with_the_count_when_its_first_searches_all_fail() {
     assert_eq!(search.asked.borrow().len(), 3, "three failures stop it");
     assert!(error.contains("3 of 3 searches failed"), "{error}");
     assert!(error.contains("heap out of memory"), "{error}");
+    let last = search.asked.borrow()[2].clone();
+    assert!(error.contains(&format!("{last}.md")), "names the note: {error}");
 }
 
 #[test]
