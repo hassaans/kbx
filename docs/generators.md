@@ -208,16 +208,26 @@ replace it, so a pair that a run doesn't keep stays at its old score. On the old
 scale, one mention was 0.5 and four about 0.8 to 0.94, above the best scores now,
 so an old queue would stay on top. A run in which `alias_cooccur` ran takes out
 the stored pairs whose `alias_cooccur` evidence has no `mentions` and that it
-didn't keep. It leaves:
+didn't keep, except:
 
 - **Pairs with a verdict,** a decision in `reviews` (a deferral, say), or an
-  acceptance held in `.kbx/`. Their old score stays until a run finds them again.
-- **Pairs away from the note** in a `--note` run.
+  acceptance held in `.kbx/`. They stay, with their evidence, verdicts, reviews
+  and acceptance as they were, but their score becomes 0, so they rank below
+  every pair with a score on the new scale. The evidence of other generators on
+  the row stops counting too, until a run keeps the pair again.
+- **Pairs away from the note** in a `--note` run. They keep their old score.
 - **Every pair** if `--generators` leaves out `alias_cooccur`, or it fails.
 
-A pair taken out that a generator still finds comes back, scored on the new
-scale, on a run that keeps it. Its verdicts are stored by cid, so they come back
+A pair taken out or put at 0 that a generator still finds is scored on the new
+scale on a run that keeps it. Its verdicts are stored by cid, so they come back
 with it.
+
+A judge's verdict doesn't move a pair in the queue, except `unsure`, which goes
+to the end unranked (spec §6.3): `accept` and `reject` are advice for the reviewer,
+and the queue is ordered by score. So a pair the judge rejected ranks where its
+score puts it. On a judged 0.1.4 queue, the old judge rejected most of the old
+alias pairs, which had the top old scores, so before this rule they filled the
+top of the queue. At 0 they are at the bottom of the ranked part, above `unsure`.
 
 **At most 50 pairs per term** (`MAX_PAIRS_PER_TERM`), from the notes that say it
 most, then by id. Ten million pairs is mostly a few broad terms each said by
