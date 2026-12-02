@@ -372,7 +372,8 @@ fn squash(raw: f64) -> f64 {
 /// records the `content_hash` of both notes, for `kbx accept` to check. A
 /// pair has one row, so one with other sections, and another cid, gives way.
 /// A pair on `alias_cooccur`'s scale from before 0.1.5 goes too, if the run
-/// covered it and didn't keep it (`docs/generators.md`).
+/// covered it and didn't keep it, or, if it was judged, reviewed or held,
+/// stays at a score of 0 (`docs/generators.md`).
 pub fn store(g: &Graph, run: &Run) -> Result<(), GenError> {
     let connection = g.connection();
     // Immediate, so that what's checked here is still true at the commit.
@@ -398,8 +399,11 @@ pub fn store(g: &Graph, run: &Run) -> Result<(), GenError> {
     let outdated = Outdated::load(&tx, run, &held)?;
     for (cid, src, dst, features) in stored {
         let gone = !eligible(&src, &dst) && !held.contains(cid.as_str());
-        if gone || outdated.covers(&cid, &src, &dst, features.as_deref()) {
+        let fate = outdated.covers(&cid, &src, &dst, features.as_deref());
+        if gone || matches!(fate, Some(Fate::Removed)) {
             tx.execute("DELETE FROM candidates WHERE cid = ?", [cid])?;
+        } else if matches!(fate, Some(Fate::Zeroed)) {
+            tx.execute("UPDATE candidates SET score = 0 WHERE cid = ?", [cid])?;
         }
     }
 
@@ -448,12 +452,21 @@ pub fn store(g: &Graph, run: &Run) -> Result<(), GenError> {
 /// now. Their evidence has no `mentions`. A run of `alias_cooccur` takes out
 /// those it covered and didn't keep, so none outranks the pairs it found.
 ///
-/// It leaves those with a verdict, a decision in `reviews` or an acceptance
-/// held in `.kbx/`, and, with `--note`, those away from the note. A run without
-/// `alias_cooccur`, or where it failed, takes out none.
+/// Those with a verdict, a decision in `reviews` or an acceptance held in
+/// `.kbx/` stay, with a score of 0, so that they still rank below the rest. It
+/// leaves those away from the note with `--note`. A run without
+/// `alias_cooccur`, or where it failed, changes none.
 struct Outdated<'a> {
     /// `None` if `alias_cooccur` didn't run.
     covered: Option<Covered<'a>>,
+}
+
+/// What a run does to a stored candidate on the old scale that it covered.
+enum Fate {
+    /// Taken out of `candidates`.
+    Removed,
+    /// Kept, at a score of 0.
+    Zeroed,
 }
 
 struct Covered<'a> {
@@ -501,20 +514,23 @@ impl<'a> Outdated<'a> {
         })
     }
 
-    /// Whether the stored candidate is one this run takes out.
-    fn covers(&self, cid: &str, src: &str, dst: &str, features: Option<&str>) -> bool {
-        let Some(covered) = &self.covered else {
-            return false;
-        };
+    /// What this run does to the stored candidate, if it's one it covered.
+    fn covers(&self, cid: &str, src: &str, dst: &str, features: Option<&str>) -> Option<Fate> {
+        let covered = self.covered.as_ref()?;
         let old = features
             .and_then(|features| serde_json::from_str::<Value>(features).ok())
             .and_then(|features| features.get("alias_cooccur").cloned())
             .is_some_and(|alias| alias.get("mentions").is_none());
-        old && covered.note.is_none_or(|id| src == id || dst == id)
-            && !covered.kept.contains(cid)
-            && !covered.held.contains(cid)
-            && !covered.judged.contains(cid)
-            && !covered.reviewed.contains(&ordered(src, dst))
+        if !old
+            || covered.note.is_some_and(|id| src != id && dst != id)
+            || covered.kept.contains(cid)
+        {
+            return None;
+        }
+        let decided = covered.held.contains(cid)
+            || covered.judged.contains(cid)
+            || covered.reviewed.contains(&ordered(src, dst));
+        Some(if decided { Fate::Zeroed } else { Fate::Removed })
     }
 }
 
