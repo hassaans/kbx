@@ -253,16 +253,20 @@ fn with_qmd_failing(vault: &Fixture, every: bool) {
     let (answer, failed) = (answer.display(), failed.display());
     let oom = "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory";
     let script = if cfg!(windows) {
-        let first = if every { "" } else { "if not exist \"{failed}\" " };
-        let first = first.replace("{failed}", &failed.to_string());
+        let first = match every {
+            true => String::new(),
+            false => format!("if not exist \"{failed}\" "),
+        };
         format!(
             "if \"%3\"==\"query\" {first}(\
              type nul > \"{failed}\" & echo {oom} 1>&2 & exit /b 134)\r\n\
              type \"{answer}\""
         )
     } else {
-        let first = if every { "" } else { "&& [ ! -e \"{failed}\" ] " };
-        let first = first.replace("{failed}", &failed.to_string());
+        let first = match every {
+            true => String::new(),
+            false => format!("&& [ ! -e \"{failed}\" ] "),
+        };
         format!(
             "if [ \"$3\" = query ] {first}; then\n\
              for a in \"$@\"; do last=$a; done\n\

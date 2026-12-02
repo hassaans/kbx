@@ -127,7 +127,7 @@ impl Generator for QmdKnn {
                 Err(error) => {
                     failures.count += 1;
                     failures.in_a_row += 1;
-                    failures.last = Some(error);
+                    failures.last = Some((note.path.clone(), error));
                     if failures.in_a_row == FAILURES_IN_A_ROW {
                         break;
                     }
@@ -151,12 +151,13 @@ impl Generator for QmdKnn {
             }
         }
 
-        if let Some(error) = failures.last {
+        if let Some((note, error)) = failures.last {
             let failed = failures.count;
             if failed == searches {
                 return Err(GenError::Searches {
                     failed,
                     searches,
+                    note,
                     error,
                 });
             }
@@ -167,7 +168,7 @@ impl Generator for QmdKnn {
             };
             warn!(
                 "qmd_knn: {failed} of {searches} searches failed{stopped}; its candidates \
-                 come from the rest. The last failure: {error}"
+                 come from the rest. The last failure, for {note}: {error}"
             );
         }
 
@@ -189,7 +190,8 @@ impl Generator for QmdKnn {
 struct Failures {
     count: usize,
     in_a_row: usize,
-    last: Option<SearchError>,
+    /// The last, with the path of the note it searched for.
+    last: Option<(String, SearchError)>,
 }
 
 /// The key of the section that says the most: the end of a pair on this side,

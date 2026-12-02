@@ -300,7 +300,11 @@ fn a_search_that_runs_out_of_memory_says_so_without_the_query() {
 #[test]
 fn output_that_is_not_json_is_an_error_without_the_output() {
     let vault = Vault::new();
-    let script = if cfg!(windows) { "echo %*" } else { "echo \"$@\"" };
+    let script = if cfg!(windows) {
+        "echo %*"
+    } else {
+        "echo \"$@\""
+    };
     let error = search(&vault, script, TEAM_X)
         .search(&note_query(), 20)
         .unwrap_err();

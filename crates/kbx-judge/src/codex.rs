@@ -8,7 +8,8 @@ use tracing::warn;
 
 use crate::ledger::quote;
 use crate::process::{
-    BATCH_TIMEOUT, Finished, PROBE_TIMEOUT, RunError, Workspace, brief, means_logged_out, run,
+    BATCH_TIMEOUT, Finished, PROBE_TIMEOUT, RunError, STDERR_ONLY, Workspace, brief,
+    means_logged_out, run,
 };
 use crate::verdict::{Spend, read_answer};
 use crate::{
@@ -274,7 +275,11 @@ fn read_turn(finished: &Finished) -> Result<Turn, JudgeError> {
     if means_logged_out(message) {
         return Err(JudgeError::NotLoggedIn(ID));
     }
-    Err(JudgeError::Failed(ID, brief(message)))
+    let message = turn
+        .failure
+        .as_deref()
+        .map_or(STDERR_ONLY.to_string(), brief);
+    Err(JudgeError::Failed(ID, message))
 }
 
 fn answer_of(turn: Turn) -> Result<Value, JudgeError> {

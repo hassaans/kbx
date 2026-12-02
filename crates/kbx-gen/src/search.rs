@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
 use kbx_core::Graph;
 use serde::Deserialize;
@@ -171,18 +171,56 @@ impl Search for QmdSearch {
             .map_err(|error| SearchError::Spawn(self.bin.clone(), error))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let mut failure = format!("qmd failed: {} {}", output.status, stderr.trim());
+            let mut failure = qmd_failure(self.command, output.status, &stderr);
             if stderr.contains("Collection not found") {
-                failure.push_str("; run `kbx doctor --fix`");
+                // The names are kbx's own, so they can be said.
+                let names: Vec<&str> = self.roots.keys().map(String::as_str).collect();
+                failure.push_str(&format!(" (it searched {})", names.join(", ")));
             }
             return Err(SearchError::Failed(failure));
         }
 
+        // Not the output itself: its snippets are note text.
         let stdout = String::from_utf8_lossy(&output.stdout);
         let rows: Vec<Row> = serde_json::from_str(json_array(&stdout))
-            .map_err(|error| SearchError::Output(format!("{error}: {}", stdout.trim())))?;
+            .map_err(|error| SearchError::Output(error.to_string()))?;
         Ok(rows.into_iter().filter_map(|row| self.hit(row)).collect())
     }
+}
+
+/// Words in qmd's stderr that say what went wrong, and how kbx says it.
+const FAILURE_KINDS: &[(&[&str], &str)] = &[
+    (
+        &["out of memory", "allocation failed", "enomem"],
+        "out of memory",
+    ),
+    (&["enospc", "no space left"], "the disk is full"),
+    (
+        &["database is locked", "sqlite_busy", "index is locked"],
+        "its index is locked",
+    ),
+    (
+        &["collection not found"],
+        "a collection is missing; run `kbx doctor --fix`",
+    ),
+    (&["already exists"], "the collection already exists"),
+    (
+        &["exceeds maximum allowed length"],
+        "an argument is too long",
+    ),
+];
+
+/// Why `qmd <command>` failed, in kbx's words: its exit status and, when its
+/// stderr shows it, the kind of failure. What qmd wrote is never repeated: it
+/// can quote notes, as `qmd query` echoes its query and `qmd embed` names the
+/// document it failed on.
+pub fn qmd_failure(command: &str, status: ExitStatus, stderr: &str) -> String {
+    let stderr = stderr.to_lowercase();
+    let kind = FAILURE_KINDS
+        .iter()
+        .find(|(words, _)| words.iter().any(|word| stderr.contains(word)));
+    let kind = kind.map_or("run it by hand to see why", |(_, kind)| kind);
+    format!("qmd {command} failed ({status}): {kind}")
 }
 
 /// The JSON in qmd's output, skipping any progress printed before it. Inside

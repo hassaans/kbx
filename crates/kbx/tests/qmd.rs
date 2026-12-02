@@ -876,7 +876,10 @@ fn a_failed_add_goes_on_to_the_rest_and_leaves_nothing_behind() {
     let warning = stderr(&output);
     assert!(warning.contains("team-a"), "{warning}");
     assert!(warning.contains("disk is full"), "{warning}");
-    assert!(!warning.contains("Token buckets"), "repeats the note: {warning}");
+    assert!(
+        !warning.contains("Token buckets"),
+        "repeats the note: {warning}"
+    );
     assert!(warning.contains("kbx doctor --fix"), "{warning}");
 
     allow(&vault, "refuse-add-team-a");
@@ -941,7 +944,7 @@ fn a_failed_replacement_keeps_the_old_collection_and_the_loop_goes_on() {
     assert!(collection.contains("team-a"), "{collection}");
     assert!(collection.contains("narrowed team-b"), "{collection}");
     assert!(
-        stderr(&output).contains("no room left"),
+        stderr(&output).contains("disk is full"),
         "{}",
         stderr(&output)
     );
