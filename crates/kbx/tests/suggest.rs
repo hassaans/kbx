@@ -243,6 +243,46 @@ fn without_qmd_the_other_generators_still_run_and_it_says_so() {
     assert!(!candidates(&vault).is_empty());
 }
 
+/// Like [`with_fake_qmd`], but the first search runs out of memory.
+fn with_qmd_failing_its_first_search(vault: &Fixture) {
+    with_fake_qmd(vault);
+    let kbx = vault.root().join(".kbx");
+    let (answer, failed) = (kbx.join("qmd-answer.json"), kbx.join("qmd-failed"));
+    let (answer, failed) = (answer.display(), failed.display());
+    let oom = "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory";
+    let script = if cfg!(windows) {
+        format!(
+            "if \"%3\"==\"query\" if not exist \"{failed}\" (\
+             type nul > \"{failed}\" & echo {oom} 1>&2 & exit /b 134)\r\n\
+             type \"{answer}\""
+        )
+    } else {
+        format!(
+            "if [ \"$3\" = query ] && [ ! -e \"{failed}\" ]; then\n\
+             : > \"{failed}\"; echo '{oom}' >&2; exit 134\nfi\n/bin/cat \"{answer}\""
+        )
+    };
+    vault.path.tool("qmd", &script);
+}
+
+#[test]
+fn a_failed_search_costs_its_own_pairs_and_says_how_many_failed() {
+    let vault = indexed();
+    with_qmd_failing_its_first_search(&vault);
+    let output = vault.kbx(&["suggest", "--judge", "none", "--generators", "qmd_knn"]);
+    let log = stderr(&output);
+    assert!(output.status.success(), "{log}");
+    assert!(!log.contains("skipped"), "{log}");
+    assert!(log.contains("1 of "), "{log}");
+    assert!(log.contains("searches failed"), "{log}");
+    let knn = json!("qmd_knn");
+    let found = |row: &Row| row.generators.as_array().unwrap().contains(&knn);
+    assert!(
+        candidates(&vault).values().any(found),
+        "the other searches' pairs are kept"
+    );
+}
+
 #[test]
 fn a_generator_asked_for_by_name_must_work() {
     let vault = indexed();

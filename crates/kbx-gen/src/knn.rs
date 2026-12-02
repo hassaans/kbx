@@ -6,7 +6,7 @@ use serde_json::json;
 use tracing::warn;
 
 use crate::pipeline::Budget;
-use crate::search::{Query, Search};
+use crate::search::{Query, Search, SearchError};
 use crate::snapshot::{Snapshot, ordered};
 use crate::{Candidate, GenError, Generator, Scope};
 
@@ -19,6 +19,10 @@ const QUERY_CHARS: usize = 1000;
 /// The most searches in one run. A qmd search is a process that loads its
 /// models, so each costs seconds, whatever the candidate budget says.
 pub const MAX_SEARCHES: usize = 100;
+
+/// Failed searches in a row that say the backend is broken, not one query: a
+/// qmd that runs out of memory fails that query alone.
+const FAILURES_IN_A_ROW: usize = 3;
 
 /// The topical neighbours of each note, from a [`Search`] backend: one search
 /// per note, the least linked notes first, up to [`MAX_SEARCHES`]. Scored by
@@ -80,6 +84,7 @@ impl Generator for QmdKnn {
 
         let mut best: BTreeMap<(String, String), Best> = BTreeMap::new();
         let mut searches = 0;
+        let mut failures = Failures::default();
         for (index, (id, note)) in notes.iter().enumerate() {
             if best.len() >= budget.per_run {
                 break;
@@ -112,7 +117,24 @@ impl Generator for QmdKnn {
                 text: &text,
             };
             searches += 1;
-            for hit in self.search.search(&query, NEIGHBORS)? {
+            let hits = match self.search.search(&query, NEIGHBORS) {
+                Ok(hits) => {
+                    failures.in_a_row = 0;
+                    hits
+                }
+                // No search can start, so none is worth trying.
+                Err(error @ SearchError::Spawn(..)) => return Err(error.into()),
+                Err(error) => {
+                    failures.count += 1;
+                    failures.in_a_row += 1;
+                    failures.last = Some(error);
+                    if failures.in_a_row == FAILURES_IN_A_ROW {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            for hit in hits {
                 let known = snapshot.notes.contains_key(&hit.note);
                 if !known || hit.note == **id || snapshot.linked(id, &hit.note) {
                     continue;
@@ -129,6 +151,26 @@ impl Generator for QmdKnn {
             }
         }
 
+        if let Some(error) = failures.last {
+            let failed = failures.count;
+            if failed == searches {
+                return Err(GenError::Searches {
+                    failed,
+                    searches,
+                    error,
+                });
+            }
+            let stopped = if failures.in_a_row == FAILURES_IN_A_ROW {
+                format!(", and it stopped after {FAILURES_IN_A_ROW} in a row")
+            } else {
+                String::new()
+            };
+            warn!(
+                "qmd_knn: {failed} of {searches} searches failed{stopped}; its candidates \
+                 come from the rest. The last failure: {error}"
+            );
+        }
+
         let candidates = best.into_iter().map(|((src, dst), best)| {
             let sections: BTreeMap<_, _> = best.sections.into_iter().collect();
             Candidate {
@@ -140,6 +182,14 @@ impl Generator for QmdKnn {
         });
         Ok(candidates.collect())
     }
+}
+
+/// The searches that failed so far.
+#[derive(Default)]
+struct Failures {
+    count: usize,
+    in_a_row: usize,
+    last: Option<SearchError>,
 }
 
 /// The key of the section that says the most: the end of a pair on this side,

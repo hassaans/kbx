@@ -116,6 +116,16 @@ pub enum GenError {
     /// The search backend failed.
     #[error(transparent)]
     Search(#[from] SearchError),
+    /// Every search a generator ran failed, `error` the last of them.
+    #[error("{failed} of {searches} searches failed: {error}")]
+    Searches {
+        /// How many failed.
+        failed: usize,
+        /// How many ran.
+        searches: usize,
+        /// Why the last one failed.
+        error: SearchError,
+    },
     /// A temporary file failed.
     #[error(transparent)]
     Io(#[from] io::Error),

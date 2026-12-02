@@ -715,6 +715,131 @@ fn qmd_knn_stops_at_its_hard_cap_taking_the_least_linked_notes_first() {
     assert_eq!(asked[0].0, id(61), "the first note with no links");
 }
 
+/// Fails the searches whose turn, counted from 0, is in `failing`, the way a
+/// qmd that ran out of memory does, and answers the rest with every note.
+struct Flaky {
+    failing: Vec<usize>,
+    error: fn() -> SearchError,
+    notes: u32,
+    asked: RefCell<Vec<String>>,
+}
+
+impl Flaky {
+    fn out_of_memory(failing: Vec<usize>, notes: u32) -> Rc<Flaky> {
+        Rc::new(Flaky {
+            failing,
+            error: || SearchError::Failed("qmd failed: JavaScript heap out of memory".into()),
+            notes,
+            asked: RefCell::default(),
+        })
+    }
+
+    /// The notes whose search worked, and those whose search failed.
+    fn outcomes(&self) -> (BTreeSet<String>, BTreeSet<String>) {
+        let (mut worked, mut failed) = (BTreeSet::new(), BTreeSet::new());
+        for (turn, note) in self.asked.borrow().iter().enumerate() {
+            let side = if self.failing.contains(&turn) {
+                &mut failed
+            } else {
+                &mut worked
+            };
+            side.insert(note.clone());
+        }
+        (worked, failed)
+    }
+}
+
+/// Lets a test keep hold of the [`Flaky`] search it gives away.
+struct SharedFlaky(Rc<Flaky>);
+
+impl Search for SharedFlaky {
+    fn search(&self, query: &Query<'_>, limit: usize) -> Result<Vec<Hit>, SearchError> {
+        self.0.search(query, limit)
+    }
+}
+
+impl Flaky {
+    fn search(&self, query: &Query<'_>, _limit: usize) -> Result<Vec<Hit>, SearchError> {
+        let Query::Note { note, .. } = query else {
+            panic!("qmd_knn searches by note");
+        };
+        let turn = self.asked.borrow().len();
+        self.asked.borrow_mut().push(note.to_string());
+        if self.failing.contains(&turn) {
+            return Err((self.error)());
+        }
+        Ok((1..=self.notes).map(|n| hit(n, 0.5)).collect())
+    }
+}
+
+#[test]
+fn qmd_knn_keeps_the_pairs_of_the_searches_that_worked() {
+    let indexed = sectioned_vault(10);
+    let search = Flaky::out_of_memory(vec![1, 4], 10);
+    let found = QmdKnn::new(Box::new(SharedFlaky(search.clone())))
+        .run(&indexed.graph, &indexed.scope())
+        .expect("two failed searches of ten don't fail the generator");
+
+    assert_eq!(search.asked.borrow().len(), 10, "it searched every note");
+    let (worked, failed) = search.outcomes();
+    assert_eq!(failed.len(), 2);
+    assert!(!found.is_empty());
+    for candidate in &found {
+        assert!(
+            worked.contains(&candidate.src) || worked.contains(&candidate.dst),
+            "{} and {} were found by no search that worked",
+            candidate.src,
+            candidate.dst
+        );
+    }
+    for note in &worked {
+        let paired = |c: &Candidate| c.src == *note || c.dst == *note;
+        assert!(found.iter().any(paired), "{note}'s hits were dropped");
+    }
+}
+
+#[test]
+fn qmd_knn_fails_with_the_count_when_its_first_searches_all_fail() {
+    let indexed = sectioned_vault(10);
+    let search = Flaky::out_of_memory((0..10).collect(), 10);
+    let error = QmdKnn::new(Box::new(SharedFlaky(search.clone())))
+        .run(&indexed.graph, &indexed.scope())
+        .unwrap_err()
+        .to_string();
+    assert_eq!(search.asked.borrow().len(), 3, "three failures stop it");
+    assert!(error.contains("3 of 3 searches failed"), "{error}");
+    assert!(error.contains("heap out of memory"), "{error}");
+}
+
+#[test]
+fn qmd_knn_stops_at_three_failures_in_a_row_and_keeps_what_it_found() {
+    let indexed = sectioned_vault(10);
+    let search = Flaky::out_of_memory(vec![2, 3, 4, 5, 6], 10);
+    let found = QmdKnn::new(Box::new(SharedFlaky(search.clone())))
+        .run(&indexed.graph, &indexed.scope())
+        .unwrap();
+    assert_eq!(search.asked.borrow().len(), 5);
+    let (worked, _) = search.outcomes();
+    assert_eq!(worked.len(), 2);
+    assert!(!found.is_empty());
+}
+
+#[test]
+fn qmd_knn_stops_at_once_when_the_backend_cannot_start() {
+    let indexed = sectioned_vault(10);
+    let search = Rc::new(Flaky {
+        failing: (0..10).collect(),
+        error: || SearchError::Spawn("qmd".into(), std::io::ErrorKind::NotFound.into()),
+        notes: 10,
+        asked: RefCell::default(),
+    });
+    let error = QmdKnn::new(Box::new(SharedFlaky(search.clone())))
+        .run(&indexed.graph, &indexed.scope())
+        .unwrap_err();
+    assert_eq!(search.asked.borrow().len(), 1);
+    assert!(error.to_string().contains("could not run qmd"), "{error}");
+}
+
 #[test]
 fn a_run_budget_stops_the_searches_once_it_holds_that_many_pairs() {
     let indexed = sectioned_vault(30);
