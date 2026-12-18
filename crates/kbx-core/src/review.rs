@@ -15,7 +15,7 @@ use tracing::warn;
 use crate::graph::Graph;
 use crate::index::{load_resolver, sha256, slash_path};
 use crate::note::{Note, parse_note};
-use crate::ontology::{NONE, Ontology, RelationKey, admits};
+use crate::ontology::{NONE, Ontology, RelationKey};
 use crate::writer::{Staged, WriteError, add_relation, holds_link, unstage_entries, write_atomic};
 
 mod accepted;
@@ -410,7 +410,7 @@ fn write_accepted(
         None => (first, second),
     };
 
-    let fit = runs_forward(&key, &first.note.class, &second.note.class);
+    let fit = runs_forward(ontology, &key, &first.note.class, &second.note.class);
     if accepting.as_written && fit == Some(key.inverted) {
         return Err(ReviewError::Reversed {
             path: first.path.clone(),
@@ -534,8 +534,10 @@ fn write_accepted(
 /// their classes. `None` if it fits neither way.
 ///
 /// §3: the schema decides direction, and a tie keeps the candidate's.
-fn runs_forward(key: &RelationKey<'_>, src: &str, dst: &str) -> Option<bool> {
-    let fits = |from, to| admits(&key.relation.domain, from) && admits(&key.relation.range, to);
+fn runs_forward(ontology: &Ontology, key: &RelationKey<'_>, src: &str, dst: &str) -> Option<bool> {
+    let fits = |from, to| {
+        ontology.admits(&key.relation.domain, from) && ontology.admits(&key.relation.range, to)
+    };
     let (from, to) = match key.inverted {
         true => (dst, src),
         false => (src, dst),

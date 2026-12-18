@@ -49,11 +49,12 @@ pub use infer::{DEFAULT_CLASS, Inferred, TypeDefaults, inferred_id};
 pub use link::Link;
 pub use lint::lint_vault;
 pub use note::{
-    Cause, Frontmatter, Note, ParseError, Property, RelationEntry, parse_note, parse_note_with,
-    split_frontmatter,
+    Cause, Frontmatter, Note, ParseError, Property, RelationEntry, extract_property_links,
+    parse_note, parse_note_with, split_frontmatter,
 };
 pub use ontology::{
-    ANY, Class, Direction, Judge, NONE, Ontology, OntologyError, Orientation, Relation, RelationKey,
+    ANY, Class, Direction, Judge, NONE, Ontology, OntologyError, Orientation, Relation,
+    RelationKey, ValueFormat,
 };
 pub use path::{canonical_path, find_on_path};
 pub use review::{

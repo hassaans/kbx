@@ -1650,3 +1650,71 @@ fn adding_a_live_note_later_displaces_an_already_indexed_backup_copy() {
         .unwrap();
     assert_eq!(after, "companies/acme.md");
 }
+
+// --- ontology v2: inheritance, aliases, case-folding, plain-ID adapters -----
+
+#[test]
+fn plain_id_source_keys_and_class_aliases_index_to_canonical_edges_and_types() {
+    let vault = Vault::initialised();
+    vault.write(
+        ".kbx/ontology.yaml",
+        r#"version: 2
+classes:
+  Entity:    {description: "An entity."}
+  Company:   {description: "A company.", extends: Entity, aliases: [org]}
+  Procedure: {description: "A procedure.", requires: [depends_on]}
+  Runbook:   {description: "A runbook.", extends: Procedure}
+  Concept:   {description: "A concept."}
+  Note:      {description: "A note."}
+relations:
+  depends_on: {inverse: required_by, domain: [Procedure], range: [Entity, Concept], weight: 0.9, value_format: any}
+  references: {inverse: referenced_by, domain: [any], range: [Entity], weight: 0.5, source_keys: [entity_refs, company_id], value_format: id}
+judge:
+  vocabulary: [depends_on, references, none]
+  direction: from_schema
+"#,
+    );
+    vault.write(
+        "companies/acme.md",
+        "---\nid: company-acme\ntype: org\ntitle: Acme Corp\n---\nBody.\n",
+    );
+    vault.write(
+        "concepts/oauth.md",
+        "---\nid: concept-oauth\ntype: concept\ntitle: OAuth\n---\nBody.\n",
+    );
+    vault.write(
+        "ops/deploy.md",
+        "---\nid: ops-deploy\ntype: runbook\ntitle: Deploy Service\ndepends_on:\n  - concept-oauth\nentity_refs:\n  - company-acme\n---\nBody.\n",
+    );
+
+    let index_out = vault.ok(&["index"]);
+    assert!(index_out.contains("indexed 3"), "{index_out}");
+    assert!(index_out.contains("0 hidden links"), "{index_out}");
+
+    // Types are canonicalized in files.type.
+    let db = vault.db();
+    let class_of = |note_id: &str| -> String {
+        db.query_row("SELECT type FROM files WHERE id = ?", [note_id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(class_of("company-acme"), "Company");
+    assert_eq!(class_of("concept-oauth"), "Concept");
+    assert_eq!(class_of("ops-deploy"), "Runbook");
+
+    // Plain-ID `depends_on` and `entity_refs` source_key become canonical frontmatter + derived edges.
+    assert!(vault.has_edge("ops-deploy", "concept-oauth", "depends_on", "frontmatter"));
+    assert!(vault.has_edge("concept-oauth", "ops-deploy", "required_by", "derived"));
+    assert!(vault.has_edge("ops-deploy", "company-acme", "references", "frontmatter"));
+    assert!(vault.has_edge("company-acme", "ops-deploy", "referenced_by", "derived"));
+
+    // Lint is completely clean (zero findings), and doctor reports all classes known.
+    let lint_out = vault.ok(&["lint"]);
+    assert!(lint_out.contains("no findings"), "{lint_out}");
+    let doctor_out = vault.ok(&["doctor"]);
+    assert!(
+        doctor_out.contains("every note's class is in"),
+        "{doctor_out}"
+    );
+}

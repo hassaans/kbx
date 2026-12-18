@@ -57,7 +57,23 @@ pub fn prompt_hash(prompt: &str, ontology: &[u8]) -> String {
 fn render_ontology(ontology: &Ontology) -> String {
     let mut text = String::from("## Ontology\n\nClasses:\n");
     for (name, class) in &ontology.classes {
-        let _ = writeln!(text, "- {name}: {}", class.description);
+        let mut extras = Vec::new();
+        if let Some(parent) = &class.extends {
+            extras.push(format!("extends {parent}"));
+        }
+        if !class.aliases.is_empty() {
+            extras.push(format!("aliases: {}", class.aliases.join(", ")));
+        }
+        if extras.is_empty() {
+            let _ = writeln!(text, "- {name}: {}", class.description);
+        } else {
+            let _ = writeln!(
+                text,
+                "- {name} ({}): {}",
+                extras.join("; "),
+                class.description
+            );
+        }
     }
     text.push_str("\nRelations, as source -> target:\n");
     for word in &ontology.judge.vocabulary {

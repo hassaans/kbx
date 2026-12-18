@@ -794,3 +794,86 @@ fn id_duplicate_message_lists_count_kept_and_skipped_paths() {
         );
     }
 }
+
+#[test]
+fn plain_id_edge_adapters_subclasses_and_case_folding_validate_cleanly() {
+    let ont = Ontology::parse(
+        r#"
+version: 2
+classes:
+  Entity:    {description: "An entity."}
+  Company:   {description: "A company.", extends: Entity, aliases: [org]}
+  Procedure: {description: "A procedure.", requires: [depends_on]}
+  Runbook:   {description: "A runbook.", extends: Procedure}
+  Concept:   {description: "A concept."}
+relations:
+  depends_on: {inverse: required_by, domain: [Procedure], range: [Entity, Concept], weight: 0.9, value_format: any}
+  references: {inverse: referenced_by, domain: [any], range: [Entity], weight: 0.5, source_keys: [entity_refs, company_id], value_format: id}
+judge:
+  vocabulary: [depends_on, references, none]
+  direction: from_schema
+"#,
+    )
+    .unwrap();
+
+    let company = parse_note(
+        "companies/acme.md",
+        "---\nid: company-acme\ntype: org\ntitle: Acme\n---\n",
+    )
+    .unwrap();
+    let concept = parse_note(
+        "concepts/oauth.md",
+        "---\nid: concept-oauth\ntype: concept\ntitle: OAuth\n---\n",
+    )
+    .unwrap();
+    let runbook = parse_note(
+        "ops/deploy.md",
+        "---\nid: ops-deploy\ntype: runbook\ntitle: Deploy\ndepends_on:\n  - company-acme\n  - \"[[concept-oauth]]\"\ncompany_id: company-acme\n---\n",
+    )
+    .unwrap();
+    let bad_format = parse_note(
+        "ops/bad.md",
+        "---\nid: ops-bad\ntype: Runbook\ntitle: Bad\ndepends_on: company-acme\nentity_refs: \"[[company-acme]]\"\n---\n",
+    )
+    .unwrap();
+    let missing_req = parse_note(
+        "ops/gap.md",
+        "---\nid: ops-gap\ntype: Runbook\ntitle: Gap\n---\n",
+    )
+    .unwrap();
+
+    let v = vault(vec![company, concept, runbook, bad_format, missing_req]);
+    let found = v.validate(&ont);
+
+    // Company (`org` alias), concept (lowercase), and runbook (subclass with mixed plain-ID + wikilink
+    // `depends_on` and plain-ID `company_id` source_key) produce ZERO findings!
+    let clean: Vec<_> = found
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.path.to_str(),
+                Some("companies/acme.md" | "concepts/oauth.md" | "ops/deploy.md")
+            )
+        })
+        .collect();
+    assert!(
+        clean.is_empty(),
+        "expected zero findings for valid v2 notes: {clean:?}"
+    );
+
+    // `entity_refs` has `value_format: id`, so passing a wikilink triggers `rel.unknown`.
+    assert!(
+        found.iter().any(|f| {
+            f.path.to_str() == Some("ops/bad.md") && f.code == FindingCode::RelUnknown
+        }),
+        "{found:?}"
+    );
+
+    // `Runbook` inherits `requires: [depends_on]` from `Procedure`.
+    assert!(
+        found
+            .iter()
+            .any(|f| { f.path.to_str() == Some("ops/gap.md") && f.code == FindingCode::SchemaGap }),
+        "{found:?}"
+    );
+}

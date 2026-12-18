@@ -262,7 +262,7 @@ fn check_types(project: &Project, yaml: &str) -> Check {
     let Ok(ontology) = Ontology::parse(yaml) else {
         return (Status::Ok, "nothing to check".to_string());
     };
-    let known = |class: &str| ontology.classes.contains_key(class);
+    let known = |class: &str| ontology.resolve_class(class).is_some();
     let defaults = project.config.type_defaults();
     let path = project.ontology.display();
     let missing: Vec<&str> = defaults

@@ -6,8 +6,8 @@ use serde_yaml::Value;
 
 use crate::index::slash_path;
 use crate::link::Link;
-use crate::note::Note;
-use crate::ontology::{Ontology, RelationKey, admits};
+use crate::note::{Note, extract_property_links};
+use crate::ontology::{Ontology, RelationKey, ValueFormat};
 
 /// A set of parsed notes that links resolve against.
 #[derive(Debug, Clone)]
@@ -328,23 +328,20 @@ impl Vault {
             report(FindingCode::IdDuplicate, note.id_line, message);
         }
 
-        match ontology.classes.get(&note.class) {
-            None => {
-                let origin = if note.inferred.class { "default " } else { "" };
-                let class = &note.class;
-                let message = format!("{origin}type `{class}` is not a class in the ontology");
-                report(FindingCode::TypeUnknown, note.class_line, message);
-            }
-            Some(class) => {
-                for key in &class.requires {
-                    let in_database = held.contains(&(note.id.clone(), key.clone()));
-                    if note.relation(key).is_none() && !in_database {
-                        let message = format!("{} requires `{key}`", note.class);
-                        report(FindingCode::SchemaGap, note.class_line, message);
-                    }
-                }
-            }
+        let resolved_class = ontology.resolve_class(&note.class);
+        if resolved_class.is_none() {
+            let origin = if note.inferred.class { "default " } else { "" };
+            let class = &note.class;
+            let message = format!("{origin}type `{class}` is not a class in the ontology");
+            report(FindingCode::TypeUnknown, note.class_line, message);
         }
+
+        // Track canonical relation keys satisfied by any frontmatter relation or
+        // valid plain-ID/source_key property on this note, plus targets per
+        // exclusive canonical relation.
+        let mut satisfied: HashSet<&str> = HashSet::new();
+        let mut exclusive_targets: HashMap<&str, (usize, String, BTreeSet<String>)> =
+            HashMap::new();
 
         for entry in &note.relations {
             let relation = ontology.lookup(&entry.key);
@@ -352,10 +349,26 @@ impl Vault {
                 let message = format!("`{}` is not a relation in the ontology", entry.key);
                 report(FindingCode::RelUnknown, entry.line, message);
             }
+            if let Some(relation) = relation
+                && relation.relation.value_format == ValueFormat::Id
+            {
+                let message = format!(
+                    "`{}` expects plain ids (`value_format: id`), not wikilinks",
+                    entry.key
+                );
+                report(FindingCode::RelUnknown, entry.line, message);
+                continue;
+            }
+            if let Some(relation) = relation {
+                satisfied.insert(relation.name);
+                if relation.inverted {
+                    satisfied.insert(entry.key.as_str());
+                }
+            }
             // A note of unknown class already has its own type.unknown.
             if let Some(relation) = relation
-                && ontology.classes.contains_key(&note.class)
-                && !admits(relation.domain(), &note.class)
+                && let Some(class) = resolved_class
+                && !ontology.admits(relation.domain(), class)
             {
                 let message = format!("{} is outside the domain of `{}`", note.class, entry.key);
                 report(FindingCode::RelDomain, entry.line, message);
@@ -364,9 +377,11 @@ impl Vault {
             for link in &entry.links {
                 targets.insert(self.check_link(link, relation, ontology, &mut report));
             }
-            if relation.is_some_and(|r| r.exclusive()) && targets.len() > 1 {
-                let message = format!("`{}` allows only one target", entry.key);
-                report(FindingCode::RelCardinality, entry.line, message);
+            if let Some(relation) = relation.filter(|r| r.exclusive()) {
+                let slot = exclusive_targets
+                    .entry(relation.name)
+                    .or_insert_with(|| (entry.line, entry.key.clone(), BTreeSet::new()));
+                slot.2.extend(targets);
             }
         }
 
@@ -374,11 +389,78 @@ impl Vault {
             let empty = match &property.value {
                 Value::Null => true,
                 Value::Sequence(items) => items.is_empty(),
+                Value::String(text) => text.trim().is_empty(),
                 _ => false,
             };
-            if !empty && ontology.lookup(&property.key).is_some() {
-                let message = format!("`{}` must be a list of quoted wikilinks", property.key);
-                report(FindingCode::RelUnknown, property.line, message);
+            let Some(relation) = ontology.lookup(&property.key) else {
+                continue;
+            };
+            if empty {
+                continue;
+            }
+            match extract_property_links(
+                &property.value,
+                property.line,
+                relation.relation.value_format,
+            ) {
+                Some(links) => {
+                    satisfied.insert(relation.name);
+                    if relation.inverted {
+                        satisfied.insert(property.key.as_str());
+                    }
+                    if let Some(class) = resolved_class
+                        && !ontology.admits(relation.domain(), class)
+                    {
+                        let message =
+                            format!("{} is outside the domain of `{}`", note.class, property.key);
+                        report(FindingCode::RelDomain, property.line, message);
+                    }
+                    let mut targets = BTreeSet::new();
+                    for link in &links {
+                        targets.insert(self.check_link(
+                            link,
+                            Some(relation),
+                            ontology,
+                            &mut report,
+                        ));
+                    }
+                    if relation.exclusive() {
+                        let slot = exclusive_targets.entry(relation.name).or_insert_with(|| {
+                            (property.line, property.key.clone(), BTreeSet::new())
+                        });
+                        slot.2.extend(targets);
+                    }
+                }
+                None => {
+                    let expected = match relation.relation.value_format {
+                        ValueFormat::Wikilink => "a list of quoted wikilinks",
+                        ValueFormat::Id => "a plain id or list of ids",
+                        ValueFormat::Any => "a wikilink, plain id, or list of them",
+                    };
+                    let message = format!("`{}` must be {expected}", property.key);
+                    report(FindingCode::RelUnknown, property.line, message);
+                }
+            }
+        }
+
+        for (_, (line, key, targets)) in exclusive_targets {
+            if targets.len() > 1 {
+                let message = format!("`{key}` allows only one target");
+                report(FindingCode::RelCardinality, line, message);
+            }
+        }
+
+        if let Some(canonical_class) = resolved_class {
+            for key in ontology.required_relations(canonical_class) {
+                let canonical_req = ontology
+                    .lookup(key)
+                    .map_or(key, |r| if r.inverted { key } else { r.name });
+                let in_database = held.contains(&(note.id.clone(), key.to_string()))
+                    || held.contains(&(note.id.clone(), canonical_req.to_string()));
+                if !satisfied.contains(canonical_req) && !satisfied.contains(key) && !in_database {
+                    let message = format!("{} requires `{key}`", note.class);
+                    report(FindingCode::SchemaGap, note.class_line, message);
+                }
             }
         }
 
@@ -438,8 +520,8 @@ impl Vault {
         let class = &resolved.note.class;
         // A target of unknown class already has its own type.unknown.
         if let Some(relation) = relation
-            && ontology.classes.contains_key(class)
-            && !admits(relation.range(), class)
+            && let Some(canonical) = ontology.resolve_class(class)
+            && !ontology.admits(relation.range(), canonical)
         {
             let message = format!("{} is outside the range of `{}`", class, relation.name);
             report(FindingCode::RelRange, link.line, message);
