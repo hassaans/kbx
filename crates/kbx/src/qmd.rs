@@ -397,11 +397,23 @@ impl Status {
 
     pub fn coverage(&self) -> Option<Coverage> {
         let counts = self.counts?;
+        // qmd deduplicates content hashes, so Pending can be lower than Total
+        // even when no vectors exist at all.
+        let embedded = match counts.vectors {
+            0 => 0,
+            _ => counts.documents.saturating_sub(counts.pending),
+        };
         Some(Coverage {
-            embedded: counts.documents.saturating_sub(counts.pending),
+            embedded,
             total: counts.documents,
             unit: DOCUMENTS,
         })
+    }
+
+    /// Whether qmd holds any vector chunks at all. `None` when `qmd status`
+    /// did not report index counts.
+    pub fn has_vectors(&self) -> Option<bool> {
+        self.counts.map(|counts| counts.vectors > 0)
     }
 }
 
@@ -473,4 +485,45 @@ fn refresh(project: &Project, step: &str) -> Result<(), String> {
         return Err(reading_failure(step, &output));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Counts, Status};
+
+    fn status(documents: usize, vectors: usize, pending: usize) -> Status {
+        Status {
+            models: String::new(),
+            index: String::new(),
+            counts: Some(Counts {
+                documents,
+                vectors,
+                pending,
+            }),
+        }
+    }
+
+    #[test]
+    fn coverage_is_zero_when_vectors_is_zero_even_if_pending_is_below_total() {
+        let status = status(4_864, 0, 4_624);
+        let coverage = status.coverage().unwrap();
+        assert_eq!(coverage.embedded, 0);
+        assert_eq!(coverage.total, 4_864);
+        assert_eq!(status.has_vectors(), Some(false));
+    }
+
+    #[test]
+    fn coverage_counts_embedded_documents_when_vectors_exist() {
+        let partial = status(80_000, 200_000, 40_000);
+        let coverage = partial.coverage().unwrap();
+        assert_eq!(coverage.embedded, 40_000);
+        assert_eq!(coverage.total, 80_000);
+        assert_eq!(partial.has_vectors(), Some(true));
+
+        let full = status(1_061, 4_200, 0);
+        let coverage = full.coverage().unwrap();
+        assert_eq!(coverage.embedded, 1_061);
+        assert_eq!(coverage.total, 1_061);
+        assert_eq!(full.has_vectors(), Some(true));
+    }
 }
