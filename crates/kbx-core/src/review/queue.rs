@@ -85,7 +85,7 @@ impl Item {
         let (Some(key), Some(src), Some(dst)) = (key, &self.src_class, &self.dst_class) else {
             return false;
         };
-        runs_forward(&key, src, dst) == Some(false)
+        runs_forward(ontology, &key, src, dst) == Some(false)
     }
 
     fn unranked(&self) -> bool {

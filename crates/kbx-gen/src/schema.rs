@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use kbx_core::{ANY, Graph};
+use kbx_core::Graph;
 use serde_json::json;
 
 use crate::snapshot::Snapshot;
@@ -31,20 +31,37 @@ impl Generator for SchemaGap {
 
         let mut gaps: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
         for (id, note) in &snapshot.notes {
-            let Some(class) = scope.ontology.classes.get(&note.class) else {
+            let Some(canonical_class) = scope.ontology.resolve_class(&note.class) else {
                 continue;
             };
-            for key in &class.requires {
-                if met.query_row([id, key], |row| row.get(0))? {
-                    continue;
-                }
+            for key in scope.ontology.required_relations(canonical_class) {
                 let Some(relation) = scope.ontology.lookup(key) else {
                     continue;
                 };
+                let mut satisfied =
+                    met.query_row([id.as_str(), key], |row| row.get::<_, bool>(0))?;
+                if !satisfied && !relation.inverted {
+                    if relation.name != key {
+                        satisfied = met
+                            .query_row([id.as_str(), relation.name], |row| row.get::<_, bool>(0))?;
+                    }
+                    if !satisfied {
+                        for source_key in &relation.relation.source_keys {
+                            if met.query_row([id.as_str(), source_key.as_str()], |row| {
+                                row.get::<_, bool>(0)
+                            })? {
+                                satisfied = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if satisfied {
+                    continue;
+                }
                 let range = relation.range();
-                let any = range.iter().any(|class| class == ANY);
                 for (other, target) in &snapshot.notes {
-                    let fits = any || range.contains(&target.class);
+                    let fits = scope.ontology.admits(range, &target.class);
                     if fits
                         && other != id
                         && target.scope == note.scope

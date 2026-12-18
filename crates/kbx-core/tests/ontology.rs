@@ -52,10 +52,13 @@ fn unknown_keys_are_rejected() {
 
 #[test]
 fn unsupported_versions_are_rejected() {
-    let next = EXAMPLE.replace("version: 1", "version: 2");
+    let v2 = EXAMPLE.replace("version: 1", "version: 2");
+    assert_eq!(Ontology::parse(&v2).unwrap().version, 2);
+
+    let next = EXAMPLE.replace("version: 1", "version: 3");
     assert!(matches!(
         Ontology::parse(&next),
-        Err(OntologyError::UnsupportedVersion(2))
+        Err(OntologyError::UnsupportedVersion(3))
     ));
 }
 
@@ -157,4 +160,110 @@ fn note_is_a_class_whether_or_not_the_file_declares_it() {
     let own = EXAMPLE.replace(note, "  Note:      {description: \"Mine.\"}\n");
     let own = Ontology::parse(&own).unwrap();
     assert_eq!(own.classes["Note"].description, "Mine.");
+}
+
+#[test]
+fn class_extends_aliases_and_case_folding_work_in_admits_and_orient() {
+    let yaml = r#"
+version: 2
+classes:
+  Entity:    {description: "An entity."}
+  Company:   {description: "A company.", extends: Entity, aliases: [org, organization]}
+  Startup:   {description: "A startup company.", extends: Company}
+  Procedure: {description: "A procedure.", requires: [depends_on]}
+  Runbook:   {description: "An ops runbook.", extends: Procedure, aliases: [playbook]}
+  Concept:   {description: "A concept."}
+relations:
+  depends_on: {inverse: required_by, domain: [Procedure], range: [Entity, Concept], weight: 0.9}
+  references: {inverse: referenced_by, domain: [any], range: [Entity], weight: 0.5, source_keys: [entity_refs, company_id], value_format: any}
+judge:
+  vocabulary: [depends_on, references, none]
+  direction: from_schema
+"#;
+    let ont = Ontology::parse(yaml).unwrap();
+
+    // Case-folding & alias resolution
+    assert_eq!(ont.resolve_class("company"), Some("Company"));
+    assert_eq!(ont.resolve_class("COMPANY"), Some("Company"));
+    assert_eq!(ont.resolve_class("org"), Some("Company"));
+    assert_eq!(ont.resolve_class("Organization"), Some("Company"));
+    assert_eq!(ont.resolve_class("playbook"), Some("Runbook"));
+    assert_eq!(ont.resolve_class("unknown"), None);
+
+    // Multi-level extends inheritance
+    assert_eq!(ont.ancestors("Startup"), ["Startup", "Company", "Entity"]);
+    assert_eq!(ont.ancestors("org"), ["Company", "Entity"]);
+    assert!(ont.admits(&["Entity".into()], "Startup"));
+    assert!(ont.admits(&["Entity".into()], "org"));
+    assert!(ont.admits(&["Procedure".into()], "playbook"));
+    assert!(!ont.admits(&["Company".into()], "Entity"));
+
+    // Inherited requires
+    assert_eq!(ont.required_relations("Runbook"), ["depends_on"]);
+    assert_eq!(ont.required_relations("playbook"), ["depends_on"]);
+
+    // Orientation honors inheritance + aliases + case-folding
+    assert_eq!(
+        ont.orient("depends_on", "playbook", "startup"),
+        Some(Orientation::Forward)
+    );
+    assert_eq!(
+        ont.orient("depends_on", "org", "runbook"),
+        Some(Orientation::Reverse)
+    );
+
+    // source_keys lookup
+    let via_source = ont.lookup("entity_refs").unwrap();
+    assert_eq!(via_source.name, "references");
+    assert!(!via_source.inverted);
+    assert_eq!(via_source.relation.value_format, kbx_core::ValueFormat::Any);
+}
+
+#[test]
+fn class_extends_cycles_missing_parents_and_collisions_are_rejected() {
+    let cycle = r#"
+version: 2
+classes:
+  A: {description: "A", extends: B}
+  B: {description: "B", extends: A}
+relations:
+  see_also: {inverse: see_also, domain: [any], range: [any], weight: 0.3, symmetric: true}
+judge:
+  vocabulary: [see_also, none]
+  direction: from_schema
+"#;
+    let err = Ontology::parse(cycle).unwrap_err().to_string();
+    assert!(err.contains("cycle"), "{err}");
+
+    let missing_parent = cycle.replace("extends: B", "extends: Ghost");
+    let err = Ontology::parse(&missing_parent).unwrap_err().to_string();
+    assert!(err.contains("Ghost"), "{err}");
+
+    let alias_collision = r#"
+version: 2
+classes:
+  Company: {description: "C", aliases: [entity]}
+  Entity:  {description: "E"}
+relations:
+  see_also: {inverse: see_also, domain: [any], range: [any], weight: 0.3, symmetric: true}
+judge:
+  vocabulary: [see_also, none]
+  direction: from_schema
+"#;
+    let err = Ontology::parse(alias_collision).unwrap_err().to_string();
+    assert!(err.contains("collides"), "{err}");
+
+    let dup_source_key = r#"
+version: 2
+classes:
+  Entity: {description: "E"}
+relations:
+  rel_a: {inverse: inv_a, domain: [any], range: [any], weight: 0.5, source_keys: [shared_ref]}
+  rel_b: {inverse: inv_b, domain: [any], range: [any], weight: 0.5, source_keys: [shared_ref]}
+judge:
+  vocabulary: [rel_a, rel_b, none]
+  direction: from_schema
+"#;
+    let err = Ontology::parse(dup_source_key).unwrap_err().to_string();
+    assert!(err.contains("shared_ref"), "{err}");
 }

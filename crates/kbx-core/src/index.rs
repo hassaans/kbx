@@ -13,8 +13,8 @@ use tracing::{debug, warn};
 use crate::exclude::{ExcludeError, Excluded, Exclusions, visible_folders};
 use crate::graph::Graph;
 use crate::infer::TypeDefaults;
-use crate::note::{Cause, Note, parse_note_with, split_frontmatter};
-use crate::ontology::{Ontology, OntologyError};
+use crate::note::{Cause, Note, extract_property_links, parse_note_with, split_frontmatter};
+use crate::ontology::{Ontology, OntologyError, ValueFormat};
 use crate::path::{canonical_path, plain_path};
 use crate::vault::{Resolver, duplicate_rank};
 use crate::writer::{reviewed, user_content};
@@ -34,6 +34,12 @@ const KBX: &str = "kbx";
 
 /// The `meta` key holding [`defaults_hash`] of the last run.
 const TYPE_DEFAULTS: &str = "type_defaults_hash";
+
+/// The `meta` key holding the hash of [`Ontology::extraction_fingerprint`] of
+/// the last run, so adding class aliases or plain-ID edge adapters triggers
+/// re-extraction while changing weights/inverses/descriptions still relinks in
+/// place without reparsing files.
+const EXTRACTION_HASH: &str = "extraction_hash";
 
 /// How many paths a run keeps for each cause.
 const EXAMPLES: usize = 3;
@@ -240,8 +246,11 @@ pub fn index_vault(
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     let types_hash = defaults_hash(defaults);
+    let extraction_hash = sha256(ontology.extraction_fingerprint().as_bytes());
     let pipeline_changed = meta(&tx, "pipeline_version")?.is_some_and(|v| v != PIPELINE_VERSION);
-    let stale = pipeline_changed || meta(&tx, TYPE_DEFAULTS)?.is_some_and(|v| v != types_hash);
+    let stale = pipeline_changed
+        || meta(&tx, TYPE_DEFAULTS)?.is_some_and(|v| v != types_hash)
+        || meta(&tx, EXTRACTION_HASH)?.is_some_and(|v| v != extraction_hash);
     let selection = if stale {
         vec![Selected::whole_vault(vault)]
     } else {
@@ -258,7 +267,7 @@ pub fn index_vault(
         )?;
     }
 
-    let mut run = Run::new(&tx, options.full, defaults)?;
+    let mut run = Run::new(&tx, options.full, defaults, &ontology)?;
     let mut on_disk = BTreeSet::new();
     for selected in &selection {
         match fs::metadata(&selected.absolute) {
@@ -308,6 +317,7 @@ pub fn index_vault(
         relink(&tx, &ontology)?;
     }
     set_meta(&tx, "ontology_hash", &ontology_hash)?;
+    set_meta(&tx, EXTRACTION_HASH, &extraction_hash)?;
     set_meta(&tx, TYPE_DEFAULTS, &types_hash)?;
     set_meta(&tx, "pipeline_version", PIPELINE_VERSION)?;
     let hidden: i64 = tx.query_row("SELECT COUNT(*) FROM links WHERE dst IS NULL", [], |row| {
@@ -653,6 +663,7 @@ struct Run<'a> {
     tx: &'a Transaction<'a>,
     force: bool,
     defaults: &'a TypeDefaults,
+    ontology: &'a Ontology,
     now: i64,
     by_path: BTreeMap<String, Indexed>,
     by_id: HashMap<String, String>,
@@ -666,6 +677,7 @@ impl<'a> Run<'a> {
         tx: &'a Transaction<'a>,
         force: bool,
         defaults: &'a TypeDefaults,
+        ontology: &'a Ontology,
     ) -> rusqlite::Result<Run<'a>> {
         let mut statement = tx.prepare("SELECT path, id, content_hash, fm_hash FROM files")?;
         let rows = statement.query_map([], |row| {
@@ -686,6 +698,7 @@ impl<'a> Run<'a> {
             tx,
             force,
             defaults,
+            ontology,
             now: unix_seconds(SystemTime::now()),
             by_path,
             by_id,
@@ -806,17 +819,21 @@ impl<'a> Run<'a> {
         }
 
         let scope = path.split_once('/').map(|(scope, _)| scope);
+        let stored_class = self
+            .ontology
+            .resolve_class(&note.class)
+            .unwrap_or(&note.class);
         self.tx.execute(
             "INSERT INTO files (path, id, type, title, content_hash, fm_hash, mtime, scope, indexed_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(path) DO UPDATE SET type = excluded.type, title = excluded.title,
                  content_hash = excluded.content_hash, fm_hash = excluded.fm_hash,
                  mtime = excluded.mtime, scope = excluded.scope, indexed_at = excluded.indexed_at",
-            params![path, note.id, note.class, note.title, content_hash, fm_hash, mtime, scope, self.now],
+            params![path, note.id, stored_class, note.title, content_hash, fm_hash, mtime, scope, self.now],
         )?;
         if fm_changed {
             self.sync_aliases(note)?;
-            let links = frontmatter_links(note);
+            let links = frontmatter_links(note, self.ontology);
             self.sync_links(&note.id, FRONTMATTER, &links)?;
         }
         self.sync_sections(note, src)?;
@@ -1033,17 +1050,50 @@ struct LinkRow {
     line: i64,
 }
 
-fn frontmatter_links(note: &Note) -> Vec<LinkRow> {
-    let links = note.relations.iter().flat_map(|entry| {
-        entry.links.iter().map(|link| LinkRow {
-            key: entry.key.clone(),
-            target: link.target.clone(),
-            fragment: link.fragment.clone(),
-            src_section: None,
-            line: link.line as i64,
-        })
-    });
-    links.collect()
+fn frontmatter_links(note: &Note, ontology: &Ontology) -> Vec<LinkRow> {
+    let mut rows = Vec::new();
+    for entry in &note.relations {
+        if ontology
+            .lookup(&entry.key)
+            .is_some_and(|r| r.relation.value_format == ValueFormat::Id)
+        {
+            continue;
+        }
+        for link in &entry.links {
+            rows.push(LinkRow {
+                key: entry.key.clone(),
+                target: link.target.clone(),
+                fragment: link.fragment.clone(),
+                src_section: None,
+                line: link.line as i64,
+            });
+        }
+    }
+    for property in &note.properties {
+        let Some(relation) = ontology.lookup(&property.key) else {
+            continue;
+        };
+        if relation.relation.value_format == ValueFormat::Wikilink {
+            continue;
+        }
+        let Some(links) = extract_property_links(
+            &property.value,
+            property.line,
+            relation.relation.value_format,
+        ) else {
+            continue;
+        };
+        for link in links {
+            rows.push(LinkRow {
+                key: property.key.clone(),
+                target: link.target,
+                fragment: link.fragment,
+                src_section: None,
+                line: link.line as i64,
+            });
+        }
+    }
+    rows
 }
 
 fn inline_links(note: &Note) -> Vec<LinkRow> {
@@ -1096,16 +1146,26 @@ fn relink(tx: &Transaction<'_>, ontology: &Ontology) -> rusqlite::Result<()> {
         }
         let Some(dst) = dst else { continue };
 
-        let (origin, inverse_of, weight) = if origin == INLINE {
-            (INLINE, None, None)
+        let (origin, rel_key, inverse_of, weight) = if origin == INLINE {
+            (INLINE, key, None, None)
         } else {
             let relation = ontology.lookup(&key);
+            let canonical_rel = match relation {
+                Some(r) if r.inverted => key,
+                Some(r) => r.name.to_string(),
+                None => key,
+            };
             let inverse_of = relation.filter(|r| r.inverted).map(|r| r.name.to_string());
-            (FRONTMATTER, inverse_of, relation.map(|r| r.relation.weight))
+            (
+                FRONTMATTER,
+                canonical_rel,
+                inverse_of,
+                relation.map(|r| r.relation.weight),
+            )
         };
         // Several links to one note are one edge; the first says where.
         wanted
-            .entry((src, dst.clone(), key, origin))
+            .entry((src, dst.clone(), rel_key, origin))
             .or_insert(EdgeRow {
                 inverse_of,
                 weight,

@@ -6,6 +6,7 @@ use serde_yaml::{Mapping, Value};
 use crate::index::slash_path;
 use crate::infer::{Inferred, TypeDefaults, inferred_id, inferred_title};
 use crate::link::Link;
+use crate::ontology::ValueFormat;
 use crate::section::{Lines, Section, extract_sections, link_heading_path};
 
 /// A markdown file with its frontmatter and sections parsed.
@@ -396,4 +397,67 @@ fn wikilinks(value: &Value, line: usize) -> Option<Vec<Link>> {
         Value::String(_) => parse(value).map(|link| vec![link]),
         _ => None,
     }
+}
+
+/// Extracts links from a frontmatter property according to a relation's
+/// [`ValueFormat`]. Returns `None` when the value does not match `format`
+/// (e.g. a nested map, boolean, or plain string when `Wikilink` is required).
+pub fn extract_property_links(
+    value: &Value,
+    line: usize,
+    format: ValueFormat,
+) -> Option<Vec<Link>> {
+    match format {
+        ValueFormat::Wikilink => wikilinks(value, line),
+        ValueFormat::Id => {
+            let parse_id = |item: &Value| -> Option<Link> {
+                let raw = plain_id_scalar(item)?;
+                // Strict `id` mode rejects wikilinks.
+                if Link::parse(&raw, line).is_some() {
+                    return None;
+                }
+                Some(Link {
+                    target: raw,
+                    fragment: None,
+                    display: None,
+                    line,
+                })
+            };
+            match value {
+                Value::Sequence(items) if !items.is_empty() => items.iter().map(parse_id).collect(),
+                Value::String(_) | Value::Number(_) => parse_id(value).map(|link| vec![link]),
+                _ => None,
+            }
+        }
+        ValueFormat::Any => {
+            let parse_any = |item: &Value| -> Option<Link> {
+                if let Some(link) = item.as_str().and_then(|text| Link::parse(text, line)) {
+                    return Some(link);
+                }
+                let raw = plain_id_scalar(item)?;
+                Some(Link {
+                    target: raw,
+                    fragment: None,
+                    display: None,
+                    line,
+                })
+            };
+            match value {
+                Value::Sequence(items) if !items.is_empty() => {
+                    items.iter().map(parse_any).collect()
+                }
+                Value::String(_) | Value::Number(_) => parse_any(value).map(|link| vec![link]),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn plain_id_scalar(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
 }

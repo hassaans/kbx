@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::infer::DEFAULT_CLASS;
 
@@ -13,13 +13,14 @@ pub const NONE: &str = "none";
 /// Frontmatter keys that are never relations.
 const RESERVED_KEYS: [&str; 7] = ["id", "type", "title", "aliases", "tags", "kbx", "qmd"];
 
-const SUPPORTED_VERSION: u32 = 1;
+const MIN_SUPPORTED_VERSION: u32 = 1;
+const MAX_SUPPORTED_VERSION: u32 = 2;
 
 /// A parsed and cross-checked `ontology.yaml`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ontology {
-    /// The schema version, currently always 1.
+    /// The schema version, 1 or 2.
     pub version: u32,
     /// Note types, by name.
     pub classes: BTreeMap<String, Class>,
@@ -30,18 +31,53 @@ pub struct Ontology {
 }
 
 /// A note type.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Class {
     /// What the class is for.
     pub description: String,
+    /// Optional parent class (single inheritance). Subclasses are admitted
+    /// everywhere their ancestors are admitted and inherit ancestor `requires`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extends: Option<String>,
+    /// Alternative spellings or legacy `type:` values that map to this class.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     /// Relation keys a note of this class must fill.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<String>,
 }
 
+/// How frontmatter values for a relation key may be formatted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueFormat {
+    /// Quoted wikilink or list of quoted wikilinks (v1 default).
+    #[default]
+    Wikilink,
+    /// Plain note id, filename, or alias scalar or list of scalars.
+    Id,
+    /// Either wikilinks or plain ids (including mixed lists).
+    Any,
+}
+
+impl ValueFormat {
+    fn is_default(&self) -> bool {
+        matches!(self, ValueFormat::Wikilink)
+    }
+
+    /// The string representation for fingerprints and diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ValueFormat::Wikilink => "wikilink",
+            ValueFormat::Id => "id",
+            ValueFormat::Any => "any",
+        }
+    }
+}
+
 /// A typed link between notes.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Relation {
     /// The key written on the target note. Equal to the relation's own name
@@ -54,27 +90,34 @@ pub struct Relation {
     /// How strongly this relation counts in graph scoring.
     pub weight: f64,
     /// A chain of this relation implies it end to end.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transitive: bool,
     /// The relation reads the same in both directions.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub symmetric: bool,
     /// At most one target per note.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclusive: bool,
     /// The inverse lives only in the index: accepting the relation writes
     /// nothing to the target note, and `kbx index` derives the mirror edge.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub derived_only: bool,
     /// The predicate `kbx export rdf` states this relation with, instead of one
     /// under [`DEFAULT_NAMESPACE`](crate::DEFAULT_NAMESPACE). May be spelled
     /// `uri`.
-    #[serde(default, alias = "uri")]
+    #[serde(default, alias = "uri", skip_serializing_if = "Option::is_none")]
     pub iri: Option<String>,
+    /// Additional frontmatter keys mapped into this relation (read-only edge
+    /// adapters for existing vaults, e.g. `entity_refs`, `company_id`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_keys: Vec<String>,
+    /// Expected frontmatter value format for this relation and its `source_keys`.
+    #[serde(default, skip_serializing_if = "ValueFormat::is_default")]
+    pub value_format: ValueFormat,
 }
 
 /// How the judge is constrained.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Judge {
     /// Relation names the judge may answer with, plus [`NONE`].
@@ -84,7 +127,7 @@ pub struct Judge {
 }
 
 /// Who decides which way a judged relation points.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
     /// `domain` and `range` decide, never the model.
@@ -144,7 +187,9 @@ pub enum OntologyError {
     #[error("invalid ontology: {0}")]
     Yaml(#[from] serde_yaml::Error),
     /// `version` is not one this build reads.
-    #[error("unsupported ontology version {0}, expected {SUPPORTED_VERSION}")]
+    #[error(
+        "unsupported ontology version {0}, expected {MIN_SUPPORTED_VERSION} or {MAX_SUPPORTED_VERSION}"
+    )]
     UnsupportedVersion(u32),
     /// Something the file names does not exist or contradicts itself.
     #[error("invalid ontology: {0}")]
@@ -157,11 +202,13 @@ impl Ontology {
     /// ontology from before it was added still covers the notes it's given to.
     pub fn parse(yaml: &str) -> Result<Ontology, OntologyError> {
         let mut ontology: Ontology = serde_yaml::from_str(yaml)?;
-        if ontology.version != SUPPORTED_VERSION {
+        if !(MIN_SUPPORTED_VERSION..=MAX_SUPPORTED_VERSION).contains(&ontology.version) {
             return Err(OntologyError::UnsupportedVersion(ontology.version));
         }
         let default = Class {
             description: "A note that doesn't say what it is.".to_string(),
+            extends: None,
+            aliases: Vec::new(),
             requires: Vec::new(),
         };
         ontology
@@ -172,7 +219,120 @@ impl Ontology {
         Ok(ontology)
     }
 
-    /// Finds the relation behind a frontmatter key, which may be an inverse.
+    /// Resolves a note's raw `type` string to its canonical class name in the
+    /// ontology: exact match first, then exact alias, then case-insensitive
+    /// class name, then case-insensitive alias.
+    pub fn resolve_class<'a>(&'a self, raw: &str) -> Option<&'a str> {
+        if let Some((canonical, _)) = self.classes.get_key_value(raw) {
+            return Some(canonical.as_str());
+        }
+        for (canonical, class) in &self.classes {
+            if class.aliases.iter().any(|alias| alias == raw) {
+                return Some(canonical.as_str());
+            }
+        }
+        for canonical in self.classes.keys() {
+            if canonical.eq_ignore_ascii_case(raw) {
+                return Some(canonical.as_str());
+            }
+        }
+        for (canonical, class) in &self.classes {
+            if class
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(raw))
+            {
+                return Some(canonical.as_str());
+            }
+        }
+        None
+    }
+
+    /// Returns the canonical class and its `extends` ancestor chain, starting
+    /// with the class itself and walking up to the root. Empty if `raw` does
+    /// not resolve to a class in the ontology.
+    pub fn ancestors<'a>(&'a self, raw: &str) -> Vec<&'a str> {
+        let Some(mut current) = self.resolve_class(raw) else {
+            return Vec::new();
+        };
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        while seen.insert(current) {
+            chain.push(current);
+            let Some(parent) = self
+                .classes
+                .get(current)
+                .and_then(|class| class.extends.as_deref())
+            else {
+                break;
+            };
+            current = parent;
+        }
+        chain
+    }
+
+    /// Whether a note of class `raw` is admitted by a `domain` or `range` list,
+    /// accounting for case-folding, class `aliases`, and `extends` inheritance.
+    pub fn admits(&self, allowed: &[String], raw: &str) -> bool {
+        if allowed.iter().any(|c| c == ANY) {
+            return true;
+        }
+        let chain = self.ancestors(raw);
+        if chain.is_empty() {
+            return allowed.iter().any(|c| c == raw);
+        }
+        allowed.iter().any(|listed| {
+            let target = self.resolve_class(listed).unwrap_or(listed.as_str());
+            chain.contains(&target)
+        })
+    }
+
+    /// All relation keys required by `raw` and any of its `extends` ancestors,
+    /// deduplicated in child-then-parent order.
+    pub fn required_relations<'a>(&'a self, raw: &str) -> Vec<&'a str> {
+        let mut keys = Vec::new();
+        let mut seen = HashSet::new();
+        for class_name in self.ancestors(raw) {
+            if let Some(class) = self.classes.get(class_name) {
+                for key in &class.requires {
+                    if seen.insert(key.as_str()) {
+                        keys.push(key.as_str());
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    /// A stable string capturing the parts of the ontology that affect how
+    /// `kbx index` extracts `files.type` and frontmatter `links` from notes on
+    /// disk: class names and aliases (for canonicalization) and relations with
+    /// non-default `value_format` or `source_keys`. Changing only inverses,
+    /// weights, descriptions, or judge vocabulary leaves this unchanged so
+    /// `kbx index` can re-derive edges without reparsing notes.
+    pub fn extraction_fingerprint(&self) -> String {
+        let mut lines = Vec::new();
+        for (name, class) in &self.classes {
+            let mut aliases = class.aliases.clone();
+            aliases.sort();
+            lines.push(format!("class:{name}:{}", aliases.join(",")));
+        }
+        for (name, relation) in &self.relations {
+            if relation.value_format != ValueFormat::Wikilink || !relation.source_keys.is_empty() {
+                let mut keys = relation.source_keys.clone();
+                keys.sort();
+                lines.push(format!(
+                    "rel:{name}:{}:{}",
+                    relation.value_format.as_str(),
+                    keys.join(",")
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// Finds the relation behind a frontmatter key, which may be a relation
+    /// name, its inverse, or one of its `source_keys`.
     pub fn lookup(&self, key: &str) -> Option<RelationKey<'_>> {
         if let Some((name, relation)) = self.relations.get_key_value(key) {
             return Some(RelationKey {
@@ -181,11 +341,21 @@ impl Ontology {
                 inverted: false,
             });
         }
-        let (name, relation) = self.relations.iter().find(|(_, r)| r.inverse == key)?;
+        if let Some((name, relation)) = self.relations.iter().find(|(_, r)| r.inverse == key) {
+            return Some(RelationKey {
+                name,
+                relation,
+                inverted: true,
+            });
+        }
+        let (name, relation) = self
+            .relations
+            .iter()
+            .find(|(_, r)| r.source_keys.iter().any(|source| source == key))?;
         Some(RelationKey {
             name,
             relation,
-            inverted: true,
+            inverted: false,
         })
     }
 
@@ -194,7 +364,8 @@ impl Ontology {
     /// relation. When it fits both ways, the pair keeps its order.
     pub fn orient(&self, rel: &str, a: &str, b: &str) -> Option<Orientation> {
         let relation = self.relations.get(rel)?;
-        let fits = |from, to| admits(&relation.domain, from) && admits(&relation.range, to);
+        let fits =
+            |from, to| self.admits(&relation.domain, from) && self.admits(&relation.range, to);
         if fits(a, b) {
             Some(Orientation::Forward)
         } else if fits(b, a) {
@@ -208,13 +379,55 @@ impl Ontology {
         if self.classes.contains_key(ANY) {
             return Err(format!("class name `{ANY}` is reserved"));
         }
+        // Check class names and aliases don't collide (case-insensitively).
+        let mut class_names: HashMap<String, &str> = HashMap::new();
+        for name in self.classes.keys() {
+            let lower = name.to_ascii_lowercase();
+            if let Some(other) = class_names.insert(lower, name.as_str()) {
+                return Err(format!(
+                    "classes `{other}` and `{name}` collide when case-folded"
+                ));
+            }
+        }
         for (name, class) in &self.classes {
+            for alias in &class.aliases {
+                let trimmed = alias.trim();
+                if trimmed.is_empty() || trimmed == ANY {
+                    return Err(format!("class {name} has invalid alias `{alias}`"));
+                }
+                let lower = alias.to_ascii_lowercase();
+                if let Some(other) = class_names.get(&lower)
+                    && *other != name.as_str()
+                {
+                    return Err(format!(
+                        "class {name} alias `{alias}` collides with class `{other}`"
+                    ));
+                }
+                class_names.insert(lower, name.as_str());
+            }
+            if let Some(parent) = &class.extends
+                && (parent == ANY || !self.classes.contains_key(parent))
+            {
+                return Err(format!("class {name} extends unknown class `{parent}`"));
+            }
             if let Some(key) = class.requires.iter().find(|key| self.lookup(key).is_none()) {
                 return Err(format!("class {name} requires unknown relation `{key}`"));
             }
         }
+        // Check `extends` has no cycles.
+        for name in self.classes.keys() {
+            let mut visited = HashSet::from([name.as_str()]);
+            let mut cursor = self.classes[name].extends.as_deref();
+            while let Some(parent) = cursor {
+                if !visited.insert(parent) {
+                    return Err(format!("class `{name}` has a cycle in `extends`"));
+                }
+                cursor = self.classes.get(parent).and_then(|c| c.extends.as_deref());
+            }
+        }
+        let mut claimed_source_keys: HashMap<&str, &str> = HashMap::new();
         for (name, relation) in &self.relations {
-            self.check_relation(name, relation)?;
+            self.check_relation(name, relation, &mut claimed_source_keys)?;
         }
         for word in &self.judge.vocabulary {
             if word != NONE && !self.relations.contains_key(word) {
@@ -224,7 +437,12 @@ impl Ontology {
         Ok(())
     }
 
-    fn check_relation(&self, name: &str, relation: &Relation) -> Result<(), String> {
+    fn check_relation<'a>(
+        &'a self,
+        name: &'a str,
+        relation: &'a Relation,
+        claimed_source_keys: &mut HashMap<&'a str, &'a str>,
+    ) -> Result<(), String> {
         for key in [name, &relation.inverse] {
             if key == NONE || RESERVED_KEYS.contains(&key) {
                 return Err(format!("relation {name} uses the reserved name `{key}`"));
@@ -257,6 +475,25 @@ impl Ontology {
                 "`{inverse}` is the inverse of more than one relation"
             ));
         }
+        for source in &relation.source_keys {
+            let key = source.as_str();
+            if key.trim().is_empty() || key == NONE || RESERVED_KEYS.contains(&key) {
+                return Err(format!(
+                    "relation {name} has reserved or empty source_key `{source}`"
+                ));
+            }
+            if self.relations.contains_key(key) || self.relations.values().any(|r| r.inverse == key)
+            {
+                return Err(format!(
+                    "relation {name} source_key `{source}` collides with a relation or inverse"
+                ));
+            }
+            if let Some(other) = claimed_source_keys.insert(key, name) {
+                return Err(format!(
+                    "source_key `{source}` is claimed by both `{other}` and `{name}`"
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -271,7 +508,9 @@ fn is_iri(text: &str) -> bool {
     }) && !text.contains(banned)
 }
 
-/// Whether `class` is in a `domain` or `range` list.
+/// Whether `class` is in a `domain` or `range` list (exact match; prefer
+/// [`Ontology::admits`] when an ontology is available).
+#[allow(dead_code)]
 pub(crate) fn admits(classes: &[String], class: &str) -> bool {
     classes.iter().any(|c| c == ANY || c == class)
 }
