@@ -364,7 +364,11 @@ fn refresh(
     // qmd that said nothing before won't start now.
     let mut status = status.and_then(|_| qmd::status(project));
     let named = project.config.qmd.index.is_some();
-    let backlog = status.as_ref().and_then(qmd::Status::backlog);
+    let measured = status
+        .as_ref()
+        .filter(|s| s.has_vectors() == Some(false) && !named)
+        .and_then(|_| qmd::estimate_chunks_per_document(project, graph));
+    let backlog = status.as_ref().and_then(|s| s.backlog(measured));
     let embedding = embed.waits_for(backlog.as_ref().map(|backlog| backlog.seconds));
     if let Some(backlog) = backlog.as_ref().filter(|b| b.count > 0 && !named) {
         backlog.announce(embedding, &qmd::embed_by_hand(project));
