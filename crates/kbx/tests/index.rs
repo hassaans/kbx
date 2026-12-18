@@ -913,7 +913,22 @@ fn an_ontology_change_rederives_edges_without_reparsing() {
 #[test]
 fn a_new_pipeline_version_rebuilds() {
     let vault = Vault::fixture();
-    vault.ok(&["index"]);
+    let first = vault.ok(&["index"]);
+    assert!(
+        !first.contains("upgraded"),
+        "initial build should not claim an upgrade:\n{first}"
+    );
+    let normal = vault.ok(&["index"]);
+    assert!(
+        !normal.contains("upgraded"),
+        "normal incremental run should not claim an upgrade:\n{normal}"
+    );
+    let full = vault.ok(&["index", "--full"]);
+    assert!(
+        !full.contains("upgraded"),
+        "manual --full rebuild should not claim an upgrade:\n{full}"
+    );
+
     vault
         .db()
         .execute("UPDATE meta SET v = 'old' WHERE k = 'pipeline_version'", [])
@@ -922,6 +937,24 @@ fn a_new_pipeline_version_rebuilds() {
     let stdout = vault.ok(&["index"]);
 
     assert!(stdout.contains("indexed 25,"), "{stdout}");
+    let upgrade_lines: Vec<_> = stdout
+        .lines()
+        .filter(|line| line.contains("upgraded"))
+        .collect();
+    assert_eq!(upgrade_lines.len(), 1, "{stdout}");
+    assert!(
+        upgrade_lines[0].contains("reviews")
+            && upgrade_lines[0].contains("accepted relations")
+            && upgrade_lines[0].contains("candidates"),
+        "{stdout}"
+    );
+
+    let after = vault.ok(&["index"]);
+    assert!(
+        !after.contains("upgraded"),
+        "subsequent run should not repeat the upgrade notice:\n{after}"
+    );
+
     let version: String = vault
         .db()
         .query_row(

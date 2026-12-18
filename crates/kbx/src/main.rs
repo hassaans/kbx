@@ -608,6 +608,11 @@ fn run_index(options: IndexOptions) -> Result<ExitCode, Box<dyn Error>> {
         &defaults,
         &options,
     )?;
+    if report.rebuilt_for_upgrade {
+        println!(
+            "rebuilt the index because kbx was upgraded (reviews, accepted relations, and candidates were kept)"
+        );
+    }
     print_index_report(&report);
     print_left_out(&report);
     print_duplicates(&report);
