@@ -1517,3 +1517,103 @@ fn the_fixture_block_ids_are_indexed() {
         .collect();
     assert_eq!(blocks, ["register", "send-user", "swap-table"]);
 }
+
+// --- duplicate ids ----------------------------------------------------------
+
+#[test]
+fn a_live_note_beats_a_backup_copy_with_the_same_id_and_lists_kept_and_skipped() {
+    let vault = Vault::initialised();
+    vault.write(
+        "_read-model-rollout-backup/2026-03-01/companies/acme.md",
+        &note(1, "Backup Acme", "", "stale backup"),
+    );
+    vault.write(
+        "archive/companies/acme.md",
+        &note(1, "Archived Acme", "", "stale archive"),
+    );
+    vault.write("companies/acme.md", &note(1, "Live Acme", "", "live note"));
+    vault.write(
+        "notes/caller.md",
+        &note(
+            2,
+            "Caller",
+            "",
+            "Links to [[companies/acme]] and [[_read-model-rollout-backup/2026-03-01/companies/acme]].",
+        ),
+    );
+
+    let output = vault.kbx(&["index"]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("indexed 2"), "{stdout}");
+    assert!(stdout.contains("2 skipped"), "{stdout}");
+    assert!(
+        stdout.contains("duplicate ids (1 id, 2 files skipped):"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "{}: kept companies/acme.md, skipped _read-model-rollout-backup/2026-03-01/companies/acme.md, archive/companies/acme.md (2 skipped files)",
+            id(1)
+        )),
+        "{stdout}"
+    );
+
+    let stored_path: String = vault
+        .db()
+        .query_row("SELECT path FROM files WHERE id = ?", [id(1)], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(stored_path, "companies/acme.md");
+
+    // Live link resolves to the live note, while lint explains the link to the skipped backup path.
+    let lint = vault.kbx(&["lint"]);
+    let lint_out = String::from_utf8_lossy(&lint.stdout);
+    assert!(
+        lint_out.contains("shared by 3 files (kept companies/acme.md, skipped _read-model-rollout-backup/2026-03-01/companies/acme.md, archive/companies/acme.md)"),
+        "{lint_out}"
+    );
+    assert!(
+        lint_out.contains("was skipped as a duplicate of id"),
+        "{lint_out}"
+    );
+    assert!(lint_out.contains("kept companies/acme.md"), "{lint_out}");
+}
+
+#[test]
+fn adding_a_live_note_later_displaces_an_already_indexed_backup_copy() {
+    let vault = Vault::initialised();
+    vault.write(
+        "_backup/acme.md",
+        &note(1, "Backup Acme", "", "backup copy"),
+    );
+    vault.ok(&["index"]);
+    let before: String = vault
+        .db()
+        .query_row("SELECT path FROM files WHERE id = ?", [id(1)], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(before, "_backup/acme.md");
+
+    vault.write("companies/acme.md", &note(1, "Live Acme", "", "live copy"));
+    let output = vault.kbx(&["index", "companies/acme.md"]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "{}: kept companies/acme.md, skipped _backup/acme.md (1 skipped file)",
+            id(1)
+        )),
+        "{stdout}"
+    );
+
+    let after: String = vault
+        .db()
+        .query_row("SELECT path FROM files WHERE id = ?", [id(1)], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(after, "companies/acme.md");
+}

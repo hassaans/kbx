@@ -683,3 +683,114 @@ fn the_id_prefix_needs_the_hyphen_form() {
     );
     assert_eq!(resolve(&vault, "01ABC other"), None);
 }
+
+#[test]
+fn a_live_note_beats_backup_underscore_and_copy_duplicates() {
+    let cases = [
+        (
+            "_read-model-rollout-backup/2026-03-01/companies/acme.md",
+            "companies/acme.md",
+        ),
+        ("archive/notes/plan.md", "notes/plan.md"),
+        ("_staging/plan.md", "notes/plan.md"),
+        ("notes/plan copy.md", "notes/plan.md"),
+        ("notes/plan copy 2.md", "notes/plan.md"),
+        ("notes/plan 2.md", "notes/plan.md"),
+        ("notes/plan (1).md", "notes/plan.md"),
+        ("notes/plan.bak.md", "notes/plan.md"),
+        ("notes/plan_backup.md", "notes/plan.md"),
+        ("_backup/plan.md", "_meta/plan.md"),
+    ];
+    for (loser, winner) in cases {
+        let forward = vault(vec![at(loser, "1", ""), at(winner, "1", "")]);
+        let reverse = vault(vec![at(winner, "1", ""), at(loser, "1", "")]);
+        assert_eq!(
+            resolved_path(&forward, "1"),
+            Some(winner.to_string()),
+            "{winner} should beat {loser}"
+        );
+        assert_eq!(
+            resolved_path(&reverse, "1"),
+            Some(winner.to_string()),
+            "{winner} should beat {loser} regardless of order"
+        );
+    }
+}
+
+#[test]
+fn link_to_a_skipped_duplicate_explains_it_is_a_duplicate() {
+    let linker = parse_note(
+        "notes/linker.md",
+        "---\nid: 2\ntype: Concept\ntitle: Linker\n---\nSee [[_backup/acme]] and [[missing-note]].\n",
+    )
+    .unwrap();
+    let vault = vault(vec![
+        at("_backup/acme.md", "1", ""),
+        at("companies/acme.md", "1", ""),
+        linker,
+    ]);
+    let found = vault.validate(&ontology());
+    let unresolved: Vec<_> = found
+        .iter()
+        .filter(|f| f.code == FindingCode::LinkUnresolved)
+        .collect();
+    assert_eq!(unresolved.len(), 2, "{found:?}");
+
+    let dup_link = unresolved
+        .iter()
+        .find(|f| f.message.contains("_backup/acme"))
+        .expect("finding for skipped duplicate path");
+    assert!(
+        dup_link.message.contains("duplicate"),
+        "{}",
+        dup_link.message
+    );
+    assert!(
+        dup_link.message.contains("companies/acme.md"),
+        "{}",
+        dup_link.message
+    );
+    assert!(dup_link.message.contains("`1`"), "{}", dup_link.message);
+
+    let missing_link = unresolved
+        .iter()
+        .find(|f| f.message.contains("missing-note"))
+        .expect("finding for missing note");
+    assert!(
+        !missing_link.message.contains("duplicate"),
+        "{}",
+        missing_link.message
+    );
+}
+
+#[test]
+fn id_duplicate_message_lists_count_kept_and_skipped_paths() {
+    let vault = vault(vec![
+        at("_read-model-rollout-backup/2026-03-01/acme.md", "1", ""),
+        at("archive/acme.md", "1", ""),
+        at("companies/acme.md", "1", ""),
+    ]);
+    let found = vault.validate(&ontology());
+    assert_eq!(found.len(), 3, "{found:?}");
+    for finding in &found {
+        assert_eq!(finding.code, FindingCode::IdDuplicate);
+        assert!(finding.message.contains("3 files"), "{}", finding.message);
+        assert!(
+            finding.message.contains("kept companies/acme.md"),
+            "{}",
+            finding.message
+        );
+        assert!(
+            finding
+                .message
+                .contains("_read-model-rollout-backup/2026-03-01/acme.md"),
+            "{}",
+            finding.message
+        );
+        assert!(
+            finding.message.contains("archive/acme.md"),
+            "{}",
+            finding.message
+        );
+    }
+}
