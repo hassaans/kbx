@@ -102,9 +102,11 @@ The line counts documents on QMD and sections on the built-in engine, and `--dry
 prints it too. `--embed` can't be combined with `--dry-run` or `--eval`, which embed
 nothing. `kbx watch --suggest` runs as `auto`.
 
-**The estimate is rough.** It's a count at a fixed rate, measured on an M2 Pro: 60
-sections a second on the built-in engine, about half that without Accelerate, and 20
-chunks a second on QMD. `qmd status` counts documents, so chunks come from the index's
+**The estimate is rough.** On the built-in engine, it weights each unembedded section by
+its text length up to the 512-token window (linear projection plus quadratic attention),
+calibrated on Apple Silicon with Accelerate (~70–85 sections a second on short notes, ~24
+on multi-paragraph notes); without Accelerate it runs about half as fast. On QMD it uses
+20 chunks a second. `qmd status` counts documents, so chunks come from the index's
 own chunks per document, or 3.2, `~/HQ`'s figure, while it has no vectors. Notes shorter
 than that, as on the synthetic vault at 1.2, come in well under: its estimate is 27
 minutes and its embed took 9, so `auto` leaves a first run there to `--embed wait`.

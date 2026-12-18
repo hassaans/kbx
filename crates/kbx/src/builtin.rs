@@ -13,10 +13,6 @@ use crate::embedding::{Backlog, Coverage, Embed, Engine};
 /// The engine's index, next to the graph.
 const SEARCH_INDEX: &str = "search-index.sqlite";
 
-/// With Accelerate on an M2 Pro: 45,183 in about 10 minutes on the 10,000-note
-/// vault, 7,097 in 111 s on the mirror. Without it, about half this.
-const SECTIONS_PER_SECOND: f64 = 60.0;
-
 const SECTIONS: &str = "sections";
 
 /// Stands in for an index a read-only run can't build.
@@ -56,11 +52,16 @@ pub fn backend(
     let index = SearchIndex::open(&path)?;
     index.sync(graph, &project.vault, None, &mut |_, _| {})?;
     let before = coverage(&index)?;
+    let missing = before.total - before.embedded;
+    let seconds = match missing {
+        0 => 0.0,
+        _ => index.unembedded_seconds(&MODEL.id())?,
+    };
     let backlog = Backlog {
-        count: before.total - before.embedded,
+        count: missing,
         unit: SECTIONS,
         chunks: None,
-        seconds: (before.total - before.embedded) as f64 / SECTIONS_PER_SECOND,
+        seconds,
     };
     let embedding = backlog.count > 0 && embed.waits_for(Some(backlog.seconds));
     if backlog.count > 0 {
