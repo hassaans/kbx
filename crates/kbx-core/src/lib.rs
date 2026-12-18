@@ -54,7 +54,7 @@ pub use note::{
 };
 pub use ontology::{
     ANY, Class, Direction, Judge, NONE, Ontology, OntologyError, Orientation, Relation,
-    RelationKey, ValueFormat,
+    RelationExamples, RelationKey, ValueFormat, VerdictDirection,
 };
 pub use path::{canonical_path, find_on_path};
 pub use review::{

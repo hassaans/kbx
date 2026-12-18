@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use kbx_core::Ontology;
+use kbx_core::{Direction, Ontology};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -79,7 +79,38 @@ fn render_ontology(ontology: &Ontology) -> String {
     for word in &ontology.judge.vocabulary {
         if let Some(relation) = ontology.relations.get(word) {
             let (domain, range) = (relation.domain.join(", "), relation.range.join(", "));
-            let _ = writeln!(text, "- {word}: {domain} -> {range}");
+            let mut flags = Vec::new();
+            if ontology.effective_direction(word) == Direction::FromModel {
+                flags.push("direction: from_model".to_string());
+            }
+            if relation.acyclic {
+                flags.push("acyclic".to_string());
+            }
+            if relation.symmetric {
+                flags.push("symmetric".to_string());
+            }
+            if !relation.disjoint_with.is_empty() {
+                flags.push(format!(
+                    "disjoint_with: {}",
+                    relation.disjoint_with.join(", ")
+                ));
+            }
+            if flags.is_empty() {
+                let _ = writeln!(text, "- {word}: {domain} -> {range}");
+            } else {
+                let _ = writeln!(text, "- {word}: {domain} -> {range} [{}]", flags.join("; "));
+            }
+            if let Some(description) = &relation.description {
+                let _ = writeln!(text, "  {description}");
+            }
+            if let Some(examples) = &relation.examples {
+                for yes in &examples.yes {
+                    let _ = writeln!(text, "  - Yes: {yes}");
+                }
+                for no in &examples.no {
+                    let _ = writeln!(text, "  - No: {no}");
+                }
+            }
         }
     }
     let vocabulary = ontology.judge.vocabulary.join(", ");
@@ -163,5 +194,67 @@ mod tests {
         assert_eq!(hash(SYSTEM_PROMPT, EXAMPLE_ONTOLOGY.as_bytes()), expected);
         assert_ne!(hash(SYSTEM_PROMPT, b"other"), expected);
         assert_ne!(hash("other", EXAMPLE_ONTOLOGY.as_bytes()), expected);
+    }
+
+    #[test]
+    fn custom_relation_descriptions_and_examples_render_into_prompt_and_affect_hash() {
+        let base = r#"version: 2
+classes:
+  Company: {description: "A company."}
+  Signal:  {description: "An observed event."}
+relations:
+  signals_about:
+    inverse: has_signal
+    domain: [Signal]
+    range: [Company]
+    weight: 0.8
+    acyclic: true
+    disjoint_with: [blocks]
+    description: "A signal reports an observable event directly involving the company."
+    examples:
+      yes: ["'Acme Series B' -> 'Acme'"]
+      no: ["'SaaS market trend' -> 'Acme'"]
+  blocks:
+    inverse: blocked_by
+    domain: [any]
+    range: [any]
+    weight: 0.9
+    direction: from_model
+    acyclic: true
+judge:
+  vocabulary: [signals_about, blocks, none]
+  direction: from_schema
+"#;
+        let ctx = context(base);
+        assert!(
+            ctx.system
+                .contains("A signal reports an observable event directly involving the company."),
+            "{}",
+            ctx.system
+        );
+        assert!(
+            ctx.system.contains("- Yes: 'Acme Series B' -> 'Acme'"),
+            "{}",
+            ctx.system
+        );
+        assert!(
+            ctx.system.contains("- No: 'SaaS market trend' -> 'Acme'"),
+            "{}",
+            ctx.system
+        );
+        assert!(
+            ctx.system.contains("direction: from_model"),
+            "{}",
+            ctx.system
+        );
+        assert!(
+            ctx.system.contains("disjoint_with: blocks"),
+            "{}",
+            ctx.system
+        );
+
+        let tweaked = base.replace("SaaS market trend", "General market note");
+        let ctx2 = context(&tweaked);
+        assert_ne!(ctx.prompt_hash, ctx2.prompt_hash);
     }
 }

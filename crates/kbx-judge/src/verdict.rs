@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kbx_core::{Graph, JUDGE_ERROR, NONE};
+use kbx_core::{Graph, JUDGE_ERROR, NONE, VerdictDirection};
 use rusqlite::{Transaction, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::Value;
@@ -38,9 +38,12 @@ pub struct Verdict {
     pub cid: String,
     /// The decision.
     pub decision: Decision,
-    /// A word from the ontology's vocabulary. It says nothing about direction:
-    /// [`kbx_core::Ontology::orient`] decides that.
+    /// A word from the ontology's vocabulary.
     pub rel: String,
+    /// Which way the judge says `rel` runs (`src_to_dst` or `dst_to_src`).
+    /// Used when `rel` has `direction: from_model`; schema-directed relations
+    /// continue to use [`kbx_core::Ontology::orient`].
+    pub direction: Option<VerdictDirection>,
     /// From 0 to 1. Stored, but never a reason to accept anything (§6.3).
     pub confidence: f64,
     /// The judge's reasoning.
@@ -70,6 +73,8 @@ struct Item {
     rationale: String,
     verdict: Decision,
     rel: String,
+    #[serde(default)]
+    direction: Option<VerdictDirection>,
     confidence: f64,
 }
 
@@ -112,6 +117,7 @@ pub(crate) fn read_answer(
             decision: settle(item.verdict, &item.rel, view, ctx),
             cid: item.cid,
             rel: item.rel,
+            direction: item.direction,
             confidence: item.confidence.clamp(0.0, 1.0),
             rationale: item.rationale,
             cost_usd: spend.cost_usd.map(|total| total / count as f64),
@@ -150,8 +156,8 @@ pub(crate) fn store(
     for verdict in verdicts {
         tx.execute(
             "INSERT OR REPLACE INTO verdicts (cid, backend, model, prompt_hash, verdict, rel,
-                 confidence, rationale, cost_usd, cached_tokens, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 confidence, rationale, cost_usd, cached_tokens, created_at, direction)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 verdict.cid,
                 backend.as_str(),
@@ -163,7 +169,8 @@ pub(crate) fn store(
                 verdict.rationale,
                 verdict.cost_usd,
                 verdict.cached_tokens,
-                now
+                now,
+                verdict.direction.map(VerdictDirection::as_str),
             ],
         )?;
     }
@@ -203,9 +210,9 @@ pub(crate) fn promote(
     for cid in cids {
         tx.execute(
             "INSERT OR REPLACE INTO verdicts (cid, backend, model, prompt_hash, verdict, rel,
-                 confidence, rationale, cost_usd, cached_tokens, created_at)
+                 confidence, rationale, cost_usd, cached_tokens, created_at, direction)
              SELECT cid, backend, model, prompt_hash, verdict, rel,
-                 confidence, rationale, cost_usd, cached_tokens, ?1
+                 confidence, rationale, cost_usd, cached_tokens, ?1, direction
              FROM verdicts v
              WHERE cid = ?2 AND backend = ?3 AND model = ?4 AND prompt_hash = ?5
                  AND EXISTS (SELECT 1 FROM verdicts newer

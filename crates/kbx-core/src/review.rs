@@ -2,7 +2,7 @@
 //! keeps a relation in `.kbx/` or, with `[write] frontmatter` on, writes it to
 //! notes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,10 +12,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use similar::TextDiff;
 use tracing::warn;
 
-use crate::graph::Graph;
+use crate::graph::{Graph, has_verdict_direction};
 use crate::index::{load_resolver, sha256, slash_path};
 use crate::note::{Note, parse_note};
-use crate::ontology::{NONE, Ontology, RelationKey};
+use crate::ontology::{Direction, NONE, Ontology, RelationKey, VerdictDirection};
 use crate::writer::{Staged, WriteError, add_relation, holds_link, unstage_entries, write_atomic};
 
 mod accepted;
@@ -192,6 +192,28 @@ pub enum ReviewError {
         /// The relation.
         rel: String,
     },
+    /// Accepting this edge would close a cycle in an `acyclic` relation.
+    #[error("rel.cycle: accepting `{rel}` from {src} to {dst} would create a cycle")]
+    Cycle {
+        /// The acyclic relation.
+        rel: String,
+        /// Source note id.
+        src: String,
+        /// Target note id.
+        dst: String,
+    },
+    /// Another relation declared `disjoint_with` already links these two notes.
+    #[error("rel.disjoint: `{rel}` is disjoint with existing `{existing}` between {src} and {dst}")]
+    Disjoint {
+        /// The relation being accepted.
+        rel: String,
+        /// The conflicting relation already on the pair.
+        existing: String,
+        /// Source note id.
+        src: String,
+        /// Target note id.
+        dst: String,
+    },
     /// The source note can't be read any more.
     #[error("source.unavailable: note {0} is not on disk; run `kbx index` and `kbx suggest`")]
     SourceUnavailable(String),
@@ -354,8 +376,15 @@ fn accept_with(
     if accepted::holds(&tx, cid)? {
         candidate.follow_index(&tx, vault)?;
     }
+    let judged = judged_rel(&tx, cid)?;
     let rel = standing_rel(&tx, &candidate, decision)?
         .ok_or_else(|| ReviewError::NoRelation(cid.to_string()))?;
+    let follows_judge = candidate.accepted_rel.is_none()
+        && (decision.rel.is_none() || decision.rel == judged.as_deref());
+    let model_direction = match follows_judge {
+        true => judged_direction(&tx, cid)?,
+        false => None,
+    };
     let accepted = write_accepted(
         &tx,
         vault,
@@ -366,6 +395,7 @@ fn accept_with(
             rel: &rel,
             reason: decision.reason,
             as_written: false,
+            model_direction,
             preview,
         },
     )?;
@@ -380,6 +410,8 @@ struct Accepting<'a> {
     /// The relation already reads from the candidate's `src`, because a person
     /// put it there, so the schema can refuse that but not turn it around.
     as_written: bool,
+    /// Direction chosen by the judge for relations with `direction: from_model`.
+    model_direction: Option<VerdictDirection>,
     /// Where to put the changes instead of in the notes, if anywhere.
     preview: Option<&'a mut Preview>,
 }
@@ -410,7 +442,13 @@ fn write_accepted(
         None => (first, second),
     };
 
-    let fit = runs_forward(ontology, &key, &first.note.class, &second.note.class);
+    let fit = runs_forward(
+        ontology,
+        &key,
+        &first.note.class,
+        &second.note.class,
+        accepting.model_direction,
+    );
     if accepting.as_written && fit == Some(key.inverted) {
         return Err(ReviewError::Reversed {
             path: first.path.clone(),
@@ -432,6 +470,22 @@ fn write_accepted(
             });
         }
     };
+
+    if key.relation.acyclic && creates_cycle(tx, &from.note.id, &to.note.id, key.name)? {
+        return Err(ReviewError::Cycle {
+            rel: key.name.to_string(),
+            src: from.note.id.clone(),
+            dst: to.note.id.clone(),
+        });
+    }
+    if let Some(existing) = disjoint_conflict(tx, ontology, &from.note.id, &to.note.id, key.name)? {
+        return Err(ReviewError::Disjoint {
+            rel: key.name.to_string(),
+            existing,
+            src: from.note.id.clone(),
+            dst: to.note.id.clone(),
+        });
+    }
 
     let (resolver, ids) = load_resolver(tx)?;
     let names = |id: &str, target: &str| {
@@ -531,10 +585,16 @@ fn write_accepted(
 }
 
 /// Whether the relation runs from the candidate's `src` to its `dst`, given
-/// their classes. `None` if it fits neither way.
-///
-/// §3: the schema decides direction, and a tie keeps the candidate's.
-fn runs_forward(ontology: &Ontology, key: &RelationKey<'_>, src: &str, dst: &str) -> Option<bool> {
+/// their classes and, when the relation uses `direction: from_model` and both
+/// directions fit the schema, the judge's `model_direction`. `None` if it fits
+/// neither way.
+fn runs_forward(
+    ontology: &Ontology,
+    key: &RelationKey<'_>,
+    src: &str,
+    dst: &str,
+    model_direction: Option<VerdictDirection>,
+) -> Option<bool> {
     let fits = |from, to| {
         ontology.admits(&key.relation.domain, from) && ontology.admits(&key.relation.range, to)
     };
@@ -543,10 +603,71 @@ fn runs_forward(ontology: &Ontology, key: &RelationKey<'_>, src: &str, dst: &str
         false => (src, dst),
     };
     match (fits(from, to), fits(to, from)) {
-        (true, _) => Some(!key.inverted),
+        (true, true) => {
+            if ontology.effective_direction(key.name) == Direction::FromModel
+                && let Some(dir) = model_direction
+            {
+                return Some(match dir {
+                    VerdictDirection::SrcToDst => true,
+                    VerdictDirection::DstToSrc => false,
+                });
+            }
+            Some(!key.inverted)
+        }
+        (true, false) => Some(!key.inverted),
         (false, true) => Some(key.inverted),
         (false, false) => None,
     }
+}
+
+/// Whether adding `src -rel-> dst` would close a cycle in `edges`.
+fn creates_cycle(tx: &Transaction<'_>, src: &str, dst: &str, rel: &str) -> rusqlite::Result<bool> {
+    if src == dst {
+        return Ok(true);
+    }
+    let mut statement = tx.prepare_cached(
+        "SELECT DISTINCT dst FROM edges WHERE src = ?1 AND rel = ?2 AND inverse_of IS NULL",
+    )?;
+    let mut seen = HashSet::from([dst.to_string()]);
+    let mut queue = VecDeque::from([dst.to_string()]);
+    while let Some(node) = queue.pop_front() {
+        let nexts: Vec<String> = statement
+            .query_map(params![node, rel], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for next in nexts {
+            if next == src {
+                return Ok(true);
+            }
+            if seen.insert(next.clone()) {
+                queue.push_back(next);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// If `edges` already holds a relation disjoint with `rel` between `src` and
+/// `dst`, returns that existing canonical relation name.
+fn disjoint_conflict(
+    tx: &Transaction<'_>,
+    ontology: &Ontology,
+    src: &str,
+    dst: &str,
+    rel: &str,
+) -> rusqlite::Result<Option<String>> {
+    let mut statement = tx.prepare_cached(
+        "SELECT DISTINCT rel FROM edges
+         WHERE ((src = ?1 AND dst = ?2) OR (src = ?2 AND dst = ?1)) AND inverse_of IS NULL",
+    )?;
+    let existing: Vec<String> = statement
+        .query_map(params![src, dst], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for other in existing {
+        if ontology.are_disjoint(rel, &other) {
+            return Ok(Some(other));
+        }
+    }
+    Ok(None)
 }
 
 /// Records a rejection, adds a strike and takes the candidate out of the
@@ -681,6 +802,26 @@ fn judged_rel(connection: &Connection, cid: &str) -> rusqlite::Result<Option<Str
             |row| row.get(0),
         )
         .optional()
+}
+
+/// The direction of the latest verdict that names a relation, if stored.
+fn judged_direction(
+    connection: &Connection,
+    cid: &str,
+) -> rusqlite::Result<Option<VerdictDirection>> {
+    if !has_verdict_direction(connection)? {
+        return Ok(None);
+    }
+    let dir: Option<String> = connection
+        .query_row(
+            "SELECT direction FROM verdicts WHERE cid = ?1 AND rel IS NOT NULL AND rel <> ?2
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![cid, NONE],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(dir.as_deref().and_then(VerdictDirection::parse))
 }
 
 /// The relation a decision is about: the one it names, or else the one already

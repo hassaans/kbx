@@ -471,6 +471,7 @@ fn accept_as_written(
         rel: key,
         reason: Some(MOVED),
         as_written: true,
+        model_direction: None,
         preview: None,
     };
     let accepted = write_accepted(&tx, vault, ontology, cid, &candidate, accepting)?;

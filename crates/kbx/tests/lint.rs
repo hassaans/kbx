@@ -320,6 +320,8 @@ fn the_help_lists_every_code() {
         "rel.domain",
         "schema.gap",
         "rel.cardinality",
+        "rel.cycle",
+        "rel.disjoint",
         "link.unstable",
         "link.unresolved",
         "note.invalid",

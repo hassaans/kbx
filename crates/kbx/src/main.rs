@@ -36,6 +36,8 @@ Finding codes:
   rel.domain       the note's class is outside the domain of a relation it holds
   schema.gap       a relation the note's class requires is missing or empty
   rel.cardinality  an exclusive relation has more than one target
+  rel.cycle        an acyclic relation forms a cycle or self-loop
+  rel.disjoint     two disjoint relations link the same pair of notes
   link.unstable    a link resolves by filename to a note with its own id (warning)
   link.unresolved  a link resolves to no note, or to more than one
   note.invalid     a file can't be read as a note, so `kbx index` leaves it out

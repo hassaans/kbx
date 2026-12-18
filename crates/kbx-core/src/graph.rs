@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS candidates (cid TEXT PRIMARY KEY, src TEXT, dst TEXT,
     src_section TEXT, dst_section TEXT);
 CREATE TABLE IF NOT EXISTS verdicts (cid TEXT, backend TEXT, model TEXT, prompt_hash TEXT, verdict TEXT,
     rel TEXT, confidence REAL, rationale TEXT, cost_usd REAL, cached_tokens INTEGER,
-    created_at INTEGER, PRIMARY KEY(cid, backend, model, prompt_hash));
+    created_at INTEGER, direction TEXT, PRIMARY KEY(cid, backend, model, prompt_hash));
 CREATE TABLE IF NOT EXISTS reviews (src TEXT, dst TEXT, rel TEXT,
     decision TEXT CHECK(decision IN ('accept','reject','defer')),
     reason TEXT, strikes INTEGER DEFAULT 0, decided_at INTEGER, PRIMARY KEY(src, dst, rel));
@@ -126,6 +126,7 @@ impl Graph {
         add_candidate_columns(&conn)?;
         add_kbx_origin(&conn)?;
         add_held_column(&conn)?;
+        add_verdict_direction_column(&conn)?;
         Ok(Graph { conn })
     }
 
@@ -301,6 +302,23 @@ fn add_held_column(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch("ALTER TABLE locks ADD COLUMN held INTEGER NOT NULL DEFAULT 0")?;
     }
     Ok(())
+}
+
+/// Upgrades `verdicts` from before `direction` (per-relation `from_model`).
+fn add_verdict_direction_column(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_verdict_direction(conn)? {
+        conn.execute_batch("ALTER TABLE verdicts ADD COLUMN direction TEXT")?;
+    }
+    Ok(())
+}
+
+/// Whether `verdicts` has the `direction` column (a read-only database from an
+/// older kbx may not).
+pub(crate) fn has_verdict_direction(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare("SELECT name FROM pragma_table_info('verdicts')")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let columns = rows.collect::<rusqlite::Result<HashSet<String>>>()?;
+    Ok(columns.contains("direction"))
 }
 
 fn candidate_columns(conn: &Connection) -> rusqlite::Result<HashSet<String>> {

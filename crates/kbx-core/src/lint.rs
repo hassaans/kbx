@@ -54,8 +54,14 @@ pub fn lint_vault(
     let (selected, notes): (Vec<bool>, Vec<Note>) = notes.into_iter().unzip();
     let vault = Vault::new(notes);
     let held = held_keys(accepted, &ontology);
+    let constraints = vault.constraint_graph(&ontology);
     for (note, _) in vault.notes().iter().zip(selected).filter(|(_, s)| *s) {
-        findings.extend(vault.validate_note_with(note, &ontology, &held));
+        findings.extend(vault.validate_note_with_constraints(
+            note,
+            &ontology,
+            &held,
+            constraints.as_ref(),
+        ));
     }
     findings.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
     Ok(findings)

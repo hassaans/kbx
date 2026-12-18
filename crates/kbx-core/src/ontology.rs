@@ -114,6 +114,26 @@ pub struct Relation {
     /// Expected frontmatter value format for this relation and its `source_keys`.
     #[serde(default, skip_serializing_if = "ValueFormat::is_default")]
     pub value_format: ValueFormat,
+    /// Optional per-relation override of `judge.direction` (`from_schema` or
+    /// `from_model`). Useful for asymmetric relations whose domain and range
+    /// admit both ends (such as `part_of`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<Direction>,
+    /// When true, chains of this relation must form a DAG (no cycles or
+    /// self-loops), checked by `kbx lint` and guarded by `kbx accept`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acyclic: bool,
+    /// Relations that cannot hold between the same pair of notes alongside
+    /// this relation, checked by `kbx lint` and guarded by `kbx accept`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disjoint_with: Vec<String>,
+    /// Optional human/judge description of when this relation holds, rendered
+    /// dynamically into the judge prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional positive/negative examples rendered into the judge prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub examples: Option<RelationExamples>,
 }
 
 /// How the judge is constrained.
@@ -132,6 +152,51 @@ pub struct Judge {
 pub enum Direction {
     /// `domain` and `range` decide, never the model.
     FromSchema,
+    /// When `domain` and `range` fit both ways, the judge's `direction`
+    /// (`src_to_dst` or `dst_to_src`) decides.
+    FromModel,
+}
+
+/// Which way a judge says a relation runs between a candidate's `src` and `dst`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerdictDirection {
+    /// `src -rel-> dst`.
+    SrcToDst,
+    /// `dst -rel-> src`.
+    DstToSrc,
+}
+
+impl VerdictDirection {
+    /// Stored value in `verdicts.direction`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerdictDirection::SrcToDst => "src_to_dst",
+            VerdictDirection::DstToSrc => "dst_to_src",
+        }
+    }
+
+    /// Parses a stored `verdicts.direction` value.
+    pub fn parse(text: &str) -> Option<VerdictDirection> {
+        match text {
+            "src_to_dst" => Some(VerdictDirection::SrcToDst),
+            "dst_to_src" => Some(VerdictDirection::DstToSrc),
+            _ => None,
+        }
+    }
+}
+
+/// Concrete positive and negative examples for a relation, rendered into the
+/// judge system prompt.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelationExamples {
+    /// Positive examples where the relation holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub yes: Vec<String>,
+    /// Negative examples where the relation does not hold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no: Vec<String>,
 }
 
 /// Which way a relation runs across a pair of notes.
@@ -359,6 +424,35 @@ impl Ontology {
         })
     }
 
+    /// The effective direction rule for `rel`: its per-relation `direction`
+    /// override if set, else `judge.direction`.
+    pub fn effective_direction(&self, rel: &str) -> Direction {
+        self.relations
+            .get(rel)
+            .and_then(|relation| relation.direction)
+            .unwrap_or(self.judge.direction)
+    }
+
+    /// Whether two relations (by canonical name, inverse, or `source_key`) are
+    /// declared mutually disjoint via `disjoint_with` on either side.
+    pub fn are_disjoint(&self, a: &str, b: &str) -> bool {
+        let (Some(ra), Some(rb)) = (self.lookup(a), self.lookup(b)) else {
+            return false;
+        };
+        if ra.name == rb.name {
+            return false;
+        }
+        ra.relation.disjoint_with.iter().any(|d| d == rb.name)
+            || rb.relation.disjoint_with.iter().any(|d| d == ra.name)
+    }
+
+    /// Whether any relation in the ontology uses `acyclic` or `disjoint_with`.
+    pub fn has_graph_constraints(&self) -> bool {
+        self.relations
+            .values()
+            .any(|r| r.acyclic || !r.disjoint_with.is_empty())
+    }
+
     /// Which way `rel` runs between a note of class `a` and one of class `b`,
     /// from its `domain` and `range`. `None` if it fits neither way, or isn't a
     /// relation. When it fits both ways, the pair keeps its order.
@@ -455,6 +549,24 @@ impl Ontology {
         }
         if relation.symmetric && relation.inverse != name {
             return Err(format!("symmetric relation {name} must be its own inverse"));
+        }
+        if relation.symmetric && relation.acyclic {
+            return Err(format!("symmetric relation {name} cannot be acyclic"));
+        }
+        if relation.symmetric && relation.direction == Some(Direction::FromModel) {
+            return Err(format!(
+                "symmetric relation {name} cannot use `direction: from_model`"
+            ));
+        }
+        for other in &relation.disjoint_with {
+            if other == name {
+                return Err(format!("relation {name} cannot be disjoint with itself"));
+            }
+            if !self.relations.contains_key(other) {
+                return Err(format!(
+                    "relation {name} lists unknown disjoint relation `{other}`"
+                ));
+            }
         }
         if let Some(iri) = relation.iri.as_deref().filter(|iri| !is_iri(iri)) {
             return Err(format!("relation {name} has `{iri}`, not an absolute IRI"));

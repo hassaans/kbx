@@ -877,3 +877,55 @@ judge:
         "{found:?}"
     );
 }
+
+#[test]
+fn acyclic_cycles_and_disjoint_relations_are_flagged_by_validate() {
+    let ont = Ontology::parse(
+        r#"version: 2
+classes:
+  Note: {description: "N"}
+relations:
+  part_of:     {inverse: has_part, domain: [any], range: [any], weight: 1.0, acyclic: true, disjoint_with: [contradicts]}
+  contradicts: {inverse: contradicts, domain: [any], range: [any], weight: 0.7, symmetric: true}
+judge:
+  vocabulary: [part_of, contradicts, none]
+  direction: from_schema
+"#,
+    )
+    .unwrap();
+
+    // 3-node cycle a -> b -> c -> a, self-loop d -> d, and disjoint pair e -part_of-> f + e -contradicts-> f.
+    let v = vault(vec![
+        at("a.md", "a", "part_of: [\"[[b]]\"]\n"),
+        at("b.md", "b", "part_of: [\"[[c]]\"]\n"),
+        at("c.md", "c", "part_of: [\"[[a]]\"]\n"),
+        at("d.md", "d", "part_of: [\"[[d]]\"]\n"),
+        at(
+            "e.md",
+            "e",
+            "part_of: [\"[[f]]\"]\ncontradicts: [\"[[f]]\"]\n",
+        ),
+        at("f.md", "f", ""),
+    ]);
+    let found = v.validate(&ont);
+    let cycles: Vec<_> = found
+        .iter()
+        .filter(|f| f.code == FindingCode::RelCycle)
+        .collect();
+    assert!(
+        cycles.iter().any(|f| f.path.to_str() == Some("a.md")),
+        "{found:?}"
+    );
+    assert!(
+        cycles.iter().any(|f| f.path.to_str() == Some("d.md")),
+        "{found:?}"
+    );
+    let disjoints: Vec<_> = found
+        .iter()
+        .filter(|f| f.code == FindingCode::RelDisjoint)
+        .collect();
+    assert!(
+        disjoints.iter().any(|f| f.path.to_str() == Some("e.md")),
+        "{found:?}"
+    );
+}

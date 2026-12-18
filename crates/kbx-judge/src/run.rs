@@ -474,6 +474,7 @@ mod tests {
             cid: view.cid.clone(),
             decision,
             rel: "none".to_string(),
+            direction: None,
             confidence: 0.5,
             rationale: "r".to_string(),
             cost_usd: cost.map(|total| total / batch.len() as f64),

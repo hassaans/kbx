@@ -7,10 +7,10 @@ classes:
   Reference: {description: "External source material."}
   Note:      {description: "A note that doesn't say what it is."}
 relations:
-  part_of:     {inverse: has_part,     domain: [any],       range: [any],       weight: 1.0, transitive: true}
-  depends_on:  {inverse: required_by,  domain: [Procedure], range: [Concept, Procedure, Entity], weight: 0.9}
+  part_of:     {inverse: has_part,     domain: [any],       range: [any],       weight: 1.0, transitive: true, direction: from_model, acyclic: true}
+  depends_on:  {inverse: required_by,  domain: [Procedure], range: [Concept, Procedure, Entity], weight: 0.9, acyclic: true}
   implements:  {inverse: implemented_by, domain: [Procedure, Entity], range: [Concept], weight: 0.8}
-  supersedes:  {inverse: superseded_by, domain: [Decision], range: [Decision], weight: 0.8, exclusive: true}
+  supersedes:  {inverse: superseded_by, domain: [Decision], range: [Decision], weight: 0.8, exclusive: true, acyclic: true}
   contradicts: {inverse: contradicts,  domain: [any],       range: [any],       weight: 0.7, symmetric: true}
   example_of:  {inverse: has_example,  domain: [any],       range: [Concept],   weight: 0.6}
   see_also:    {inverse: see_also,     domain: [any],       range: [any],       weight: 0.3, symmetric: true}
