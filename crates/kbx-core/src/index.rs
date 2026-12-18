@@ -16,7 +16,7 @@ use crate::infer::TypeDefaults;
 use crate::note::{Cause, Note, parse_note_with, split_frontmatter};
 use crate::ontology::{Ontology, OntologyError};
 use crate::path::{canonical_path, plain_path};
-use crate::vault::Resolver;
+use crate::vault::{Resolver, duplicate_rank};
 use crate::writer::{reviewed, user_content};
 
 /// The `rel` of an edge from an inline `[[link]]`.
@@ -24,7 +24,7 @@ pub const MENTIONS: &str = "mentions";
 
 /// Bump when the same file should compile to different rows, which makes the
 /// next run rebuild.
-const PIPELINE_VERSION: &str = "5";
+const PIPELINE_VERSION: &str = "6";
 
 const FRONTMATTER: &str = "frontmatter";
 const INLINE: &str = "inline";
@@ -63,7 +63,7 @@ pub struct IndexReport {
     pub unchanged: usize,
     /// Files whose rows were dropped: deleted, or no longer notes.
     pub removed: usize,
-    /// Files that claim an id an earlier path holds.
+    /// Files that claim an id another note kept.
     pub skipped: usize,
     /// Files that could not be read or parsed.
     pub failed: usize,
@@ -78,6 +78,18 @@ pub struct IndexReport {
     /// What's behind `skipped` and `failed`, and what `exclude` or `.gitignore`
     /// kept out when nothing else explains a whole-vault run with no notes.
     pub left_out: BTreeMap<Cause, LeftOut>,
+    /// Duplicate `id`s seen in this run, with the winning path kept and the
+    /// losing paths skipped.
+    pub duplicates: BTreeMap<String, DuplicateId>,
+}
+
+/// Files sharing one `id`: the winner kept in the index and the paths skipped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DuplicateId {
+    /// The winning path kept in the index.
+    pub kept: String,
+    /// The losing paths skipped during this run, in path order.
+    pub skipped: BTreeSet<String>,
 }
 
 impl IndexReport {
@@ -92,6 +104,22 @@ impl IndexReport {
         if files.examples.len() < EXAMPLES {
             files.examples.push(path.to_string());
         }
+    }
+
+    fn record_duplicate(&mut self, id: &str, kept: &str, skipped: &str) {
+        let entry = self
+            .duplicates
+            .entry(id.to_string())
+            .or_insert_with(|| DuplicateId {
+                kept: kept.to_string(),
+                skipped: BTreeSet::new(),
+            });
+        if entry.kept != kept {
+            let old_kept = std::mem::replace(&mut entry.kept, kept.to_string());
+            entry.skipped.insert(old_kept);
+            entry.skipped.remove(kept);
+        }
+        entry.skipped.insert(skipped.to_string());
     }
 
     /// What was left out, most common first. Equal counts keep the order of
@@ -261,7 +289,12 @@ pub fn index_vault(
     for path in gone {
         run.forget(&path)?;
     }
-    for path in &on_disk {
+    // Process live paths before underscore and backup/archive paths so a live
+    // note claims its id first rather than writing and immediately forgetting a
+    // backup copy.
+    let mut ordered: Vec<&String> = on_disk.iter().collect();
+    ordered.sort_by(|a, b| duplicate_rank(a).cmp(&duplicate_rank(b)));
+    for path in ordered {
         run.index_file(vault, path)?;
     }
 
@@ -733,22 +766,27 @@ impl<'a> Run<'a> {
         if self.by_path.get(&path).is_some_and(|f| f.id != note.id) {
             self.forget(&path)?;
         }
-        // `files.id` is unique. The lowest path keeps an id, wherever a run
-        // starts from, so an incremental run agrees with a rebuild. A holder
+        // `files.id` is unique. Live paths beat underscore folders and
+        // backup/archive/copy paths, with the lowest path breaking ties, so an
+        // incremental run agrees with a rebuild and with `Vault::new`. A holder
         // that's gone from disk, outside the paths of this run, has no claim.
         if let Some(holder) = self.by_id.get(&note.id).filter(|h| **h != path).cloned() {
             let on_disk = vault.join(&holder).is_file();
-            if on_disk && holder < path {
+            if on_disk && duplicate_rank(&holder) <= duplicate_rank(&path) {
                 warn!(
-                    "{path}: id {} is already used by {holder}, skipping",
+                    "{path}: id {} is already kept by {holder}, skipping",
                     note.id
                 );
                 self.report.skipped += 1;
                 self.report.leave_out(&path, Cause::DuplicateId);
+                self.report.record_duplicate(&note.id, &holder, &path);
                 return Ok(());
             }
             if on_disk {
-                warn!("{holder}: id {} is also used by {path}, skipping", note.id);
+                warn!("{holder}: id {} is now kept by {path}, skipping", note.id);
+                self.report.skipped += 1;
+                self.report.leave_out(&holder, Cause::DuplicateId);
+                self.report.record_duplicate(&note.id, &path, &holder);
             }
             self.forget(&holder)?;
         }

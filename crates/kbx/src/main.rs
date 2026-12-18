@@ -39,8 +39,9 @@ Finding codes:
   link.unstable    a link resolves by filename to a note with its own id (warning)
   link.unresolved  a link resolves to no note, or to more than one
   note.invalid     a file can't be read as a note, so `kbx index` leaves it out
-  id.duplicate     several files claim one id; the lowest path keeps it, and links
-                   and `kbx graph` go there
+  id.duplicate     several files claim one id; live paths beat underscore
+                   folders and backup/archive/copy paths (lowest path breaks
+                   ties), and links and `kbx graph` go there
 
 Every code is an error except link.unstable, a warning. Only errors make kbx lint
 exit 1; --strict promotes warnings to errors.
@@ -609,6 +610,7 @@ fn run_index(options: IndexOptions) -> Result<ExitCode, Box<dyn Error>> {
     )?;
     print_index_report(&report);
     print_left_out(&report);
+    print_duplicates(&report);
     if report.stored_nothing() {
         return Err(stored_nothing(&report).into());
     }
@@ -646,6 +648,30 @@ fn print_left_out(report: &IndexReport) {
         if more > 0 {
             println!("    and {more} more");
         }
+    }
+}
+
+/// Every duplicate id seen in this run, with the winning path kept and the
+/// paths skipped.
+fn print_duplicates(report: &IndexReport) {
+    if report.duplicates.is_empty() {
+        return;
+    }
+    let ids = report.duplicates.len();
+    let skipped: usize = report.duplicates.values().map(|d| d.skipped.len()).sum();
+    println!(
+        "duplicate ids ({}, {} skipped):",
+        plural(ids, "id"),
+        plural(skipped, "file"),
+    );
+    for (id, dup) in &report.duplicates {
+        let skipped_list: Vec<_> = dup.skipped.iter().map(String::as_str).collect();
+        println!(
+            "  {id}: kept {}, skipped {} ({})",
+            dup.kept,
+            skipped_list.join(", "),
+            plural(skipped_list.len(), "skipped file"),
+        );
     }
 }
 

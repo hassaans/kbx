@@ -42,11 +42,41 @@ path without `.md`, lowercased, with its runs of letters and digits joined by
 - **It's stable.** It depends on the path alone, so no other note can change it,
   and every run gets the same one.
 - **It's safe from collisions.** `a/b.md`, `a-b.md` and `A/B.md` share a slug and
-  differ in the digest. If two files still claim one id, the lowest path keeps it
-  and `kbx lint` reports `id.duplicate`, as for ids you write yourself.
+  differ in the digest. If two files still claim one id, kbx keeps the live note
+  rather than a backup copy (see [Duplicate ids](#duplicate-ids) below) and
+  `kbx lint` reports `id.duplicate`, as for ids you write yourself.
 - **It follows the file.** Moving or renaming a note gives it a new id. Its open
   candidates are gone, and its rejections and strikes stay with the old id. To
   keep an id through a rename, put `id:` in the note yourself.
+
+## Duplicate ids
+
+When more than one file claims the same `id`, `kbx index` and `kbx lint` pick
+the same winner and skip the rest. Both commands list each duplicate `id` with
+the path kept, the paths skipped, and the count.
+
+Which file wins goes by tier, lowest first:
+
+1. **Live paths** — normal vault paths with no backup, archive, or underscore
+   markers.
+2. **Underscore- or dot-prefixed paths** — files inside a folder starting with
+   `_` or `.`, or filenames starting with `_` (such as `_staging/` or `_drafts/`).
+3. **Backup, archive, and copy paths** — files inside any parent folder
+   containing a backup/archive word (`backup`, `backups`, `bak`, `archive`,
+   `archives`, `archived`, `snapshot`, `snapshots`, `old`, `trash`, `quarantine`,
+   `rollback`, `deprecated`, `copy`, `copies`, such as
+   `_read-model-rollout-backup/...`), or filenames with a copy/backup suffix
+   (`foo copy.md`, `foo copy 2.md`, `foo 2.md`, `foo (1).md`, `foo.bak.md`,
+   `foo_backup.md`, `foo (conflicted copy).md`).
+
+Within the same tier, the lowest slash path wins (lexicographic string order,
+the same order SQLite uses).
+
+To steer the choice yourself or keep backup trees out of the index altogether,
+add them to `exclude` in `kbx.toml` (see [Excluding files](excluding.md)). If a
+link targets a skipped duplicate's path or name and resolves to no live note,
+`kbx lint` reports `link.unresolved` with the skipped path, the shared `id`,
+and the path that was kept.
 
 ## Types
 

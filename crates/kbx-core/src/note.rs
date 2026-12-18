@@ -170,7 +170,7 @@ pub enum Cause {
     /// Anything else that stops a file being read as a note, as a phrase that
     /// reads the same for every file it applies to.
     Invalid(String),
-    /// The note claims an id that a lower path keeps.
+    /// The note claims an id that another note keeps.
     DuplicateId,
     /// `exclude` or a `.gitignore` keeps it out, as the rule says.
     Excluded(String),
@@ -207,7 +207,7 @@ impl fmt::Display for Cause {
         match self {
             Cause::NestedMap(key) => write!(f, "frontmatter key `{key}` holds a nested map"),
             Cause::Invalid(reason) => f.write_str(reason),
-            Cause::DuplicateId => f.write_str("a note at a lower path has the same `id`"),
+            Cause::DuplicateId => f.write_str("another note kept the same `id`"),
             Cause::Excluded(why) => f.write_str(why),
         }
     }

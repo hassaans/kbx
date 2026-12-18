@@ -14,7 +14,10 @@ use crate::ontology::{Ontology, RelationKey, admits};
 pub struct Vault {
     notes: Vec<Note>,
     resolver: Resolver,
-    /// The notes claiming each id, lowest path first.
+    /// Skipped duplicate notes, kept solely so broken links targeting a skipped
+    /// duplicate's path or name can be reported as pointing at a duplicate.
+    skipped_resolver: Resolver,
+    /// The notes claiming each id, winner first according to [`duplicate_rank`].
     holders: HashMap<String, Vec<usize>>,
 }
 
@@ -92,8 +95,9 @@ pub enum FindingCode {
     /// A file can't be read as a note, so `kbx index` fails it and it has no
     /// rows.
     NoteInvalid,
-    /// Several files claim one id. The lowest path keeps it, and the others
-    /// answer to nothing.
+    /// Several files claim one id. Live paths beat underscore folders and
+    /// backup/archive/copy paths, with the lowest path breaking ties; the
+    /// others answer to nothing.
     IdDuplicate,
 }
 
@@ -236,24 +240,36 @@ impl Resolver {
 
 impl Vault {
     /// Indexes `notes` by id, filename and alias. Links to a name several
-    /// notes share don't resolve. Of notes that share an id, only the one with
-    /// the lowest path is registered, by id or any other name: `kbx index`
-    /// gives the others no rows, and the two must agree on where a link goes.
+    /// notes share don't resolve. Of notes that share an id, only the winner
+    /// chosen by [`duplicate_rank`] (live paths before underscore folders and
+    /// backup/archive/copy paths, then lowest path) is registered, by id or
+    /// any other name: `kbx index` gives the others no rows, and the two must
+    /// agree on where a link goes.
     pub fn new(notes: Vec<Note>) -> Vault {
         let mut holders: HashMap<String, Vec<usize>> = HashMap::new();
         for (index, note) in notes.iter().enumerate() {
             holders.entry(note.id.clone()).or_default().push(index);
         }
         let mut resolver = Resolver::default();
+        let mut skipped_resolver = Resolver::default();
         for indexes in holders.values_mut() {
             // As strings, like the index: `Path` order puts `a/x` before `a-b/x`.
-            indexes.sort_by_key(|&index| slash_path(&notes[index].path));
+            indexes.sort_by(|&a, &b| {
+                let pa = slash_path(&notes[a].path);
+                let pb = slash_path(&notes[b].path);
+                duplicate_rank(&pa).cmp(&duplicate_rank(&pb))
+            });
             let note = &notes[indexes[0]];
             resolver.add(indexes[0], &note.id, &note.path, &note.aliases);
+            for &skipped_index in &indexes[1..] {
+                let skipped = &notes[skipped_index];
+                skipped_resolver.add(skipped_index, &skipped.id, &skipped.path, &skipped.aliases);
+            }
         }
         Vault {
             notes,
             resolver,
+            skipped_resolver,
             holders,
         }
     }
@@ -375,19 +391,19 @@ impl Vault {
     /// Says who else claims this note's id, if anyone does.
     fn duplicate_message(&self, note: &Note) -> Option<String> {
         let holders = self.holders.get(&note.id)?;
-        let paths = holders.iter().map(|&index| &self.notes[index].path);
-        let others: Vec<_> = paths
-            .filter(|path| **path != note.path)
-            .map(|path| path.display().to_string())
-            .collect();
-        if others.is_empty() {
+        if holders.len() < 2 {
             return None;
         }
-        let keeper = self.notes[holders[0]].path.display();
+        let kept = self.notes[holders[0]].path.display();
+        let skipped: Vec<_> = holders[1..]
+            .iter()
+            .map(|&index| self.notes[index].path.display().to_string())
+            .collect();
+        let total = holders.len();
         Some(format!(
-            "id `{}` is also used by {}; links go to {keeper}",
+            "id `{}` is shared by {total} files (kept {kept}, skipped {})",
             note.id,
-            others.join(", ")
+            skipped.join(", ")
         ))
     }
 
@@ -401,11 +417,17 @@ impl Vault {
         report: &mut impl FnMut(FindingCode, usize, String),
     ) -> String {
         let Some(resolved) = self.resolve(link) else {
-            let mut message = format!("`{}` does not resolve to exactly one note", link.target);
             let count = self.resolver.match_count(&link.target);
-            if count > 1 {
-                message.push_str(&format!(": {count} notes match"));
-            }
+            let message = if count > 1 {
+                format!(
+                    "`{}` does not resolve to exactly one note: {count} notes match",
+                    link.target
+                )
+            } else if let Some((matched, _)) = self.skipped_resolver.matches(&link.target) {
+                self.skipped_link_message(&link.target, &matched)
+            } else {
+                format!("`{}` does not resolve to exactly one note", link.target)
+            };
             report(FindingCode::LinkUnresolved, link.line, message);
             return link.target.clone();
         };
@@ -424,6 +446,153 @@ impl Vault {
         }
         resolved.note.id.clone()
     }
+
+    /// Explains an unresolved link whose target matches one or more skipped
+    /// duplicate files rather than missing files.
+    fn skipped_link_message(&self, target: &str, matched: &[usize]) -> String {
+        if let [index] = matched {
+            let skipped = &self.notes[*index];
+            let keeper = &self.notes[self.holders[&skipped.id][0]];
+            return format!(
+                "`{target}` points at {}, which was skipped as a duplicate of id `{}` (kept {})",
+                skipped.path.display(),
+                skipped.id,
+                keeper.path.display()
+            );
+        }
+        let first = &self.notes[matched[0]];
+        if matched.iter().all(|&i| self.notes[i].id == first.id) {
+            let keeper = &self.notes[self.holders[&first.id][0]];
+            return format!(
+                "`{target}` points at {} skipped duplicate files of id `{}` (kept {})",
+                matched.len(),
+                first.id,
+                keeper.path.display()
+            );
+        }
+        format!(
+            "`{target}` points at {} files that were skipped as duplicate ids",
+            matched.len()
+        )
+    }
+}
+
+/// Parent directory tokens that mark a backup, archive, or snapshot copy when
+/// two notes claim the same `id`.
+const BACKUP_DIR_TOKENS: &[&str] = &[
+    "backup",
+    "backups",
+    "bak",
+    "archive",
+    "archives",
+    "archived",
+    "snapshot",
+    "snapshots",
+    "old",
+    "trash",
+    "quarantine",
+    "rollback",
+    "deprecated",
+    "copies",
+    "copy",
+];
+
+/// Ranks a vault-relative slash path when multiple files share the same `id`.
+/// Lower ranks win:
+/// - Tier 0: normal live note paths.
+/// - Tier 1: paths inside an underscore- or dot-prefixed folder, or files
+///   whose name starts with `_`.
+/// - Tier 2: paths inside a backup/archive/snapshot/old/trash folder, or files
+///   with a backup/copy suffix (such as `foo copy.md`, `foo 2.md`, `foo.bak.md`,
+///   `foo_backup.md`, or conflicted-copy names).
+///
+/// Ties within a tier break by lexicographic slash-path order, matching SQLite.
+pub(crate) fn duplicate_rank(path: &str) -> (u8, &str) {
+    (duplicate_tier(path), path)
+}
+
+fn duplicate_tier(path: &str) -> u8 {
+    let (dir, file) = match path.rsplit_once('/') {
+        Some((dir, file)) => (Some(dir), file),
+        None => (None, path),
+    };
+    let mut tier = 0u8;
+    if let Some(dir) = dir {
+        for segment in dir.split('/') {
+            let lower = segment.to_ascii_lowercase();
+            if lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|token| BACKUP_DIR_TOKENS.contains(&token))
+            {
+                return 2;
+            }
+            if segment.starts_with('_') || segment.starts_with('.') {
+                tier = tier.max(1);
+            }
+        }
+    }
+    let stem = file
+        .strip_suffix(".md")
+        .or_else(|| file.strip_suffix(".MD"))
+        .or_else(|| {
+            let lower = file.to_ascii_lowercase();
+            lower.ends_with(".md").then(|| &file[..file.len() - 3])
+        })
+        .unwrap_or(file);
+    let lower_stem = stem.to_ascii_lowercase();
+    if is_copy_stem(&lower_stem) {
+        return 2;
+    }
+    if file.starts_with('_') {
+        tier = tier.max(1);
+    }
+    tier
+}
+
+fn is_copy_stem(stem: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        ".bak",
+        "_bak",
+        "-bak",
+        ".backup",
+        "_backup",
+        "-backup",
+        ".copy",
+        "_copy",
+        "-copy",
+        " copy",
+        " (copy)",
+        ".old",
+        "_old",
+        "-old",
+        " conflicted copy",
+        " (conflicted copy)",
+    ];
+    if SUFFIXES.iter().any(|suffix| stem.ends_with(suffix)) || stem.contains("conflicted copy") {
+        return true;
+    }
+    if let Some((_, tail)) = stem.rsplit_once(" copy ")
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some(inner) = stem
+        .strip_suffix(')')
+        .and_then(|rest| rest.rsplit_once(" ("))
+        .map(|(_, digits)| digits)
+        && !inner.is_empty()
+        && inner.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some((_, tail)) = stem.rsplit_once(' ')
+        && let Ok(n) = tail.parse::<u32>()
+        && (2..=99).contains(&n)
+    {
+        return true;
+    }
+    false
 }
 
 /// The names a file answers to: its stem and its path without the extension.
