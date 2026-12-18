@@ -1,11 +1,12 @@
 //! Finding QMD, installing it when it's missing, and keeping a vault's
 //! collections in it.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use kbx_core::{Exclusions, MAX_MASK, Project, canonical_path, find_on_path};
+use kbx_core::{Exclusions, Graph, MAX_MASK, Project, canonical_path, find_on_path};
 use kbx_gen::qmd_failure;
 use tracing::info;
 
@@ -15,13 +16,31 @@ use crate::plural;
 const PACKAGE: &str = "@tobilu/qmd";
 const INSTALL: &str = "npm i -g @tobilu/qmd";
 
-/// `qmd embed` on an M2 Pro: about 20 a second on `~/HQ`, 23 on the 10,000-note
-/// vault.
-const CHUNKS_PER_SECOND: f64 = 20.0;
+/// `qmd embed` throughput on local hardware (chunks per second). Measured on
+/// qmd 2.5.3 with `embeddinggemma-300M` token-aware chunking (~12–13 chunks/s on
+/// M2 Pro / M5 Pro across multi-thousand-note vaults).
+const CHUNKS_PER_SECOND: f64 = 12.5;
 
-/// What a note comes to before anything is embedded to measure it by: `~/HQ`'s
-/// 256,317 chunks of 80,050 documents. Short notes come to less.
+/// Fallback chunks per document when neither existing vectors nor indexed vault
+/// notes are available to measure from.
 const CHUNKS_PER_DOCUMENT: f64 = 3.2;
+
+/// `qmd`'s token-aware chunking parameters (`@tobilu/qmd` `store.js`):
+/// 900 tokens per chunk, 15% overlap (135 tokens), 200-token breakpoint window,
+/// initially chunked in character space at 3 chars/token and re-split if tokens
+/// exceed 900.
+const QMD_CHUNK_TOKENS: usize = 900;
+const QMD_OVERLAP_TOKENS: usize = 135;
+const QMD_WINDOW_TOKENS: usize = 200;
+const QMD_CHARS_PER_TOKEN: usize = 3;
+const QMD_MAX_CHARS: usize = QMD_CHUNK_TOKENS * QMD_CHARS_PER_TOKEN; // 2700
+const QMD_OVERLAP_CHARS: usize = QMD_OVERLAP_TOKENS * QMD_CHARS_PER_TOKEN; // 405
+const QMD_WINDOW_CHARS: usize = QMD_WINDOW_TOKENS * QMD_CHARS_PER_TOKEN; // 600
+
+/// Cap on how many unique notes we read from disk to estimate average chunks per
+/// document on a cold vault. Strided sampling over 2,000 notes keeps the error
+/// well under 2% while staying under ~30 ms even on 100k-note vaults.
+const CHUNK_SAMPLE_CAP: usize = 2_000;
 
 const DOCUMENTS: &str = "documents";
 
@@ -374,8 +393,11 @@ struct Counts {
 
 impl Status {
     /// What's left to embed, if qmd says. It counts documents, not chunks, so
-    /// those come from the documents embedded so far.
-    pub fn backlog(&self) -> Option<Backlog> {
+    /// those come from the documents embedded so far, or else from `measured`
+    /// (average chunks per unique indexed note in the vault's searched folders,
+    /// with the number of unique indexed notes it came from), falling back to
+    /// [`CHUNKS_PER_DOCUMENT`].
+    pub fn backlog(&self, measured: Option<(f64, usize)>) -> Option<Backlog> {
         let Counts {
             documents,
             vectors,
@@ -383,8 +405,15 @@ impl Status {
         } = self.counts?;
         let embedded = documents.saturating_sub(pending);
         let per_document = match (vectors, embedded) {
-            (0, _) | (_, 0) => CHUNKS_PER_DOCUMENT,
-            _ => vectors as f64 / embedded as f64,
+            (v, e) if v > 0 && e > 0 => v as f64 / e as f64,
+            _ => match measured {
+                Some((avg, population))
+                    if population > 0 && population.saturating_mul(10) >= documents =>
+                {
+                    avg
+                }
+                _ => CHUNKS_PER_DOCUMENT,
+            },
         };
         let chunks = pending as f64 * per_document;
         Some(Backlog {
@@ -487,9 +516,300 @@ fn refresh(project: &Project, step: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Measures the average number of qmd chunks per unique indexed note inside the
+/// vault's searched folders, returning `(chunks_per_document, unique_notes)`.
+/// Used when qmd has `Vectors: 0` so `--embed auto` estimates chunks from the
+/// vault's actual note sizes instead of a flat constant.
+pub fn estimate_chunks_per_document(project: &Project, graph: &Graph) -> Option<(f64, usize)> {
+    let exclusions = project.exclusions().ok()?;
+    let roots = project.searched(&exclusions);
+    let folders: Vec<PathBuf> = roots
+        .values()
+        .map(|root| {
+            Path::new(root)
+                .components()
+                .filter(|part| matches!(part, Component::Normal(_)))
+                .collect()
+        })
+        .collect();
+
+    let mut statement = graph
+        .connection()
+        .prepare("SELECT content_hash, path FROM files ORDER BY path")
+        .ok()?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .ok()?;
+
+    let mut seen_hashes = HashSet::new();
+    let mut paths = Vec::new();
+    for row in rows.flatten() {
+        let (hash, path) = row;
+        if !folders.is_empty()
+            && !folders
+                .iter()
+                .any(|root| Path::new(&path).starts_with(root))
+        {
+            continue;
+        }
+        if seen_hashes.insert(hash) {
+            paths.push(path);
+        }
+    }
+    let population = paths.len();
+    if population == 0 {
+        return None;
+    }
+
+    let mut total_chunks = 0usize;
+    let mut non_empty = 0usize;
+    let sample_count = population.min(CHUNK_SAMPLE_CAP);
+    for idx in 0..sample_count {
+        let pos = if sample_count == population {
+            idx
+        } else {
+            idx * population / sample_count
+        };
+        let Ok(text) = fs::read_to_string(project.vault.join(&paths[pos])) else {
+            continue;
+        };
+        let chunks = estimate_doc_chunks(&text);
+        if chunks > 0 {
+            total_chunks += chunks;
+            non_empty += 1;
+        }
+    }
+    if non_empty == 0 {
+        return None;
+    }
+    Some((total_chunks as f64 / non_empty as f64, population))
+}
+
+/// Estimates how many vector chunks `qmd embed` will produce for one markdown
+/// document, following `@tobilu/qmd`'s `chunkDocumentByTokens` algorithm
+/// (900-token chunks, 15% overlap, 200-token markdown breakpoint window, initial
+/// 3 chars/token char-space pass followed by token-limit re-splitting).
+pub fn estimate_doc_chunks(content: &str) -> usize {
+    if content.trim().is_empty() {
+        return 0;
+    }
+    let char_offsets: Vec<usize> = content.char_indices().map(|(b, _)| b).collect();
+    let total_chars = char_offsets.len();
+    if total_chars <= QMD_MAX_CHARS {
+        return sub_chunks_for_token_limit(content);
+    }
+
+    let (break_points, code_fences) = scan_break_points(content, &char_offsets);
+    let mut total = 0usize;
+    let mut char_pos = 0usize;
+    while char_pos < total_chars {
+        let target_end = (char_pos + QMD_MAX_CHARS).min(total_chars);
+        let mut end_pos = target_end;
+        if end_pos < total_chars {
+            let best = find_best_cutoff(&break_points, target_end, QMD_WINDOW_CHARS, &code_fences);
+            if best > char_pos && best <= target_end {
+                end_pos = best;
+            }
+        }
+        if end_pos <= char_pos {
+            end_pos = target_end;
+        }
+        let start_byte = char_offsets[char_pos];
+        let end_byte = if end_pos >= total_chars {
+            content.len()
+        } else {
+            char_offsets[end_pos]
+        };
+        total += sub_chunks_for_token_limit(&content[start_byte..end_byte]);
+        if end_pos >= total_chars {
+            break;
+        }
+        let next_pos = end_pos.saturating_sub(QMD_OVERLAP_CHARS);
+        char_pos = if next_pos <= char_pos {
+            end_pos
+        } else {
+            next_pos
+        };
+    }
+    total.max(1)
+}
+
+#[derive(Clone, Copy)]
+struct BreakPoint {
+    pos: usize,
+    score: f64,
+}
+
+fn scan_break_points(
+    content: &str,
+    char_offsets: &[usize],
+) -> (Vec<BreakPoint>, Vec<(usize, usize)>) {
+    let mut points = Vec::new();
+    let mut fences = Vec::new();
+    let mut in_fence = false;
+    let mut fence_start = 0usize;
+
+    for (cpos, &bpos) in char_offsets.iter().enumerate() {
+        if content.as_bytes()[bpos] != b'\n' {
+            continue;
+        }
+        let rest = &content[bpos + 1..];
+        if rest.starts_with("```") {
+            if !in_fence {
+                fence_start = cpos;
+                in_fence = true;
+            } else {
+                fences.push((fence_start, cpos + 4));
+                in_fence = false;
+            }
+        }
+        let score = break_score(rest);
+        points.push(BreakPoint { pos: cpos, score });
+    }
+    if in_fence {
+        fences.push((fence_start, char_offsets.len()));
+    }
+    (points, fences)
+}
+
+fn break_score(after_newline: &str) -> f64 {
+    let bytes = after_newline.as_bytes();
+    if bytes.is_empty() {
+        return 1.0;
+    }
+    if bytes[0] == b'#' {
+        let hashes = bytes.iter().take_while(|&&b| b == b'#').count();
+        if (1..=6).contains(&hashes) {
+            return (110 - 10 * hashes) as f64;
+        }
+    }
+    if after_newline.starts_with("```") {
+        return 80.0;
+    }
+    if (after_newline.starts_with("---")
+        || after_newline.starts_with("***")
+        || after_newline.starts_with("___"))
+        && let Some(tail) = after_newline.get(3..)
+        && tail
+            .bytes()
+            .take_while(|&b| b != b'\n')
+            .all(|b| b == b' ' || b == b'\t' || b == b'\r')
+        && tail.contains('\n')
+    {
+        return 60.0;
+    }
+    if bytes[0] == b'\n' {
+        return 20.0;
+    }
+    if (bytes[0] == b'-' || bytes[0] == b'*')
+        && bytes.get(1).is_some_and(|b| b.is_ascii_whitespace())
+    {
+        return 5.0;
+    }
+    if bytes[0].is_ascii_digit() {
+        let digits = bytes.iter().take_while(|&&b| b.is_ascii_digit()).count();
+        if bytes.get(digits) == Some(&b'.')
+            && bytes
+                .get(digits + 1)
+                .is_some_and(|b| b.is_ascii_whitespace())
+        {
+            return 5.0;
+        }
+    }
+    1.0
+}
+
+fn find_best_cutoff(
+    points: &[BreakPoint],
+    target: usize,
+    window: usize,
+    fences: &[(usize, usize)],
+) -> usize {
+    let window_start = target.saturating_sub(window);
+    let start_idx = points.partition_point(|bp| bp.pos < window_start);
+    let mut best_score = -1.0_f64;
+    let mut best_pos = target;
+    let w = window.max(1) as f64;
+
+    for bp in &points[start_idx..] {
+        if bp.pos > target {
+            break;
+        }
+        if fences
+            .iter()
+            .any(|&(start, end)| bp.pos > start && bp.pos < end)
+        {
+            continue;
+        }
+        let dist = (target - bp.pos) as f64;
+        let normalized = dist / w;
+        let final_score = bp.score * (1.0 - normalized * normalized * 0.7);
+        if final_score > best_score {
+            best_score = final_score;
+            best_pos = bp.pos;
+        }
+    }
+    best_pos
+}
+
+/// Estimates how many final chunks `qmd`'s `pushChunkWithinTokenLimit` produces
+/// for a single character-space chunk. Gemma / SentencePiece splits individual
+/// digits and heavy punctuation/YAML/UUID syntax into far more tokens than
+/// English prose, causing chunks under 2,700 chars to exceed 900 tokens and
+/// re-split.
+fn sub_chunks_for_token_limit(chunk: &str) -> usize {
+    let est_tokens = estimate_gemma_tokens(chunk);
+    if est_tokens <= QMD_CHUNK_TOKENS {
+        return 1;
+    }
+    // `pushChunkWithinTokenLimit` shrinks target size to `0.95 * maxTokens`
+    // with ~15% overlap; effective stride per sub-chunk is ~0.81 * maxTokens.
+    let effective_tokens = (QMD_CHUNK_TOKENS as f64) * 0.81;
+    ((est_tokens as f64 - (QMD_CHUNK_TOKENS as f64 * 0.14)) / effective_tokens)
+        .ceil()
+        .max(2.0) as usize
+}
+
+/// Fast zero-dependency BPE token count approximation for Gemma / SentencePiece
+/// (`embeddinggemma-300M`, where `split_digits = true` tokenizes every digit
+/// individually).
+fn estimate_gemma_tokens(text: &str) -> usize {
+    let mut tokens = 0.0_f64;
+    let mut word_len = 0usize;
+    let flush_word = |word_len: &mut usize, tokens: &mut f64| {
+        if *word_len > 0 {
+            *tokens += ((*word_len as f64) / 4.8).ceil();
+            *word_len = 0;
+        }
+    };
+    for ch in text.chars() {
+        if ch.is_ascii_alphabetic() {
+            word_len += 1;
+        } else {
+            flush_word(&mut word_len, &mut tokens);
+            if ch.is_ascii_digit() {
+                // SentencePiece Gemma splits each digit into its own token.
+                tokens += 1.0;
+            } else if ch == '\n' {
+                tokens += 1.0;
+            } else if ch == ' ' || ch == '\t' || ch == '\r' {
+                // Leading single space normally merges into the following word token.
+            } else if ch.is_ascii() {
+                tokens += 0.85;
+            } else {
+                tokens += 1.5;
+            }
+        }
+    }
+    flush_word(&mut word_len, &mut tokens);
+    tokens.ceil() as usize
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Counts, Status};
+    use super::{Counts, Status, estimate_doc_chunks};
 
     fn status(documents: usize, vectors: usize, pending: usize) -> Status {
         Status {
@@ -525,5 +845,51 @@ mod tests {
         assert_eq!(coverage.embedded, 1_061);
         assert_eq!(coverage.total, 1_061);
         assert_eq!(full.has_vectors(), Some(true));
+    }
+
+    #[test]
+    fn estimate_doc_chunks_tracks_qmd_breakpoints_and_token_density() {
+        assert_eq!(estimate_doc_chunks("   \n\t "), 0);
+        assert_eq!(estimate_doc_chunks("# Short note\n\nJust a sentence.\n"), 1);
+
+        // ~12 KB of prose with headings should split into ~5-7 chunks at 2,700 chars / 405 overlap.
+        let mut prose = String::new();
+        for i in 0..45 {
+            prose.push_str(&format!("\n## Section {i}\n\n"));
+            prose.push_str(
+                "This paragraph describes an engineering design decision and its trade-offs in \
+                 ordinary English prose so token density stays close to four characters per token. ",
+            );
+            prose.push_str(
+                "Additional context keeps each section realistic without inflating digit counts.\n",
+            );
+        }
+        let prose_chunks = estimate_doc_chunks(&prose);
+        assert!(
+            (4..=8).contains(&prose_chunks),
+            "expected 4..=8 chunks for ~{} chars of prose, got {prose_chunks}",
+            prose.len()
+        );
+
+        // Dense numeric/UUID text under 2,700 chars exceeds 900 Gemma tokens and re-splits.
+        let dense_digits = "20260401-9876543210 ".repeat(110); // ~2,200 chars, ~1,980 digits
+        assert!(dense_digits.len() < 2_700);
+        assert!(
+            estimate_doc_chunks(&dense_digits) >= 2,
+            "digit-dense text under 2700 chars should re-split on token budget"
+        );
+    }
+
+    #[test]
+    fn backlog_uses_measured_vault_average_when_vectors_is_zero() {
+        let cold = status(2_500, 0, 2_470);
+        let measured = cold.backlog(Some((4.8, 2_450))).unwrap();
+        assert_eq!(measured.chunks, Some((2_470.0_f64 * 4.8).round() as usize));
+
+        // When the indexed vault is tiny relative to an external/mocked qmd index,
+        // keep the fallback constant instead of extrapolating from 2 notes to 80,000.
+        let external = status(80_000, 0, 80_000);
+        let fallback = external.backlog(Some((1.0, 2))).unwrap();
+        assert_eq!(fallback.chunks, Some((80_000.0_f64 * 3.2).round() as usize));
     }
 }

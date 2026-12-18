@@ -106,10 +106,11 @@ nothing. `kbx watch --suggest` runs as `auto`.
 its text length up to the 512-token window (linear projection plus quadratic attention),
 calibrated on Apple Silicon with Accelerate (~70–85 sections a second on short notes, ~24
 on multi-paragraph notes); without Accelerate it runs about half as fast. On QMD it uses
-20 chunks a second. `qmd status` counts documents, so chunks come from the index's
-own chunks per document, or 3.2, `~/HQ`'s figure, while it has no vectors. Notes shorter
-than that, as on the synthetic vault at 1.2, come in well under: its estimate is 27
-minutes and its embed took 9, so `auto` leaves a first run there to `--embed wait`.
+12.5 chunks a second (calibrated on QMD 2.5's `embeddinggemma-300M` token-aware chunking).
+`qmd status` counts documents, so chunks come from the index's own chunks per document once
+vectors exist; while `Vectors: 0`, kbx measures the vault's indexed notes directly using
+QMD's 900-token / 15%-overlap breakpoint chunking (falling back to 3.2 only when the vault
+has no indexed notes to sample from).
 
 **A QMD run that goes without keeps nothing in the search cache.** What a half-built
 index finds shouldn't outlive the run, so each such run repeats its searches and `qmd

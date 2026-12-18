@@ -356,7 +356,7 @@ fn a_large_pending_embed_is_estimated_and_not_waited_for() {
     assert!(output.status.success(), "{}", stderr(&output));
     let log = stderr(&output);
     assert!(log.contains("80000 documents"), "{log}");
-    assert!(log.contains("3.6 hours"), "{log}");
+    assert!(log.contains("5.7 hours"), "{log}");
     assert!(log.contains("kbx suggest --embed wait"), "{log}");
     assert!(log.contains("embed`"), "{log}");
     assert_eq!(count(&vault, "embed"), 0);
@@ -398,7 +398,7 @@ fn the_estimate_uses_the_chunks_per_document_so_far() {
     let output = vault.kbx(&["suggest", "--judge", "none"]);
     let log = stderr(&output);
     assert!(log.contains("about 200000 chunks"), "{log}");
-    assert!(log.contains("2.8 hours"), "{log}");
+    assert!(log.contains("4.4 hours"), "{log}");
     let said = stdout(&output);
     assert!(
         said.contains("vectors: 40000 of 80000 documents (50%)"),
@@ -452,6 +452,71 @@ fn embed_skip_leaves_even_a_small_embed() {
     assert_eq!(count(&vault, "embed"), 0);
     assert_eq!(count(&vault, "update"), 1);
     assert_eq!(count(&vault, "query"), 2);
+}
+
+#[test]
+fn embed_auto_measures_long_notes_and_skips_when_chunks_exceed_limit() {
+    // 20 long notes (~15 KB each, ~7-8 chunks each -> ~150 chunks -> ~12s at 12.5 chunks/s)
+    // vs 20 short notes (~1 chunk each -> 20 chunks -> ~1.6s).
+    // With a 0.12 min (7.2 s) auto limit, long notes exceed the limit and skip
+    // embedding, whereas short notes stay under the limit and run `qmd embed`.
+    let make_vault = |long: bool| {
+        let vault = Fixture::bare(fake_qmd());
+        let paragraph = "Architecture rationale and deployment details for knowledge graph indexing, \
+                         search ranking, and ontology validation across large markdown vaults.\n\n";
+        for i in 1..=20 {
+            let body = if long {
+                let mut text = format!("# Note {i}\n\n");
+                for section in 1..=14 {
+                    text.push_str(&format!("## Section {section}\n\n"));
+                    for _ in 0..8 {
+                        text.push_str(paragraph);
+                    }
+                }
+                text
+            } else {
+                format!("# Note {i}\n\nShort note {i}.\n")
+            };
+            vault.write(&format!("notes/note-{i:02}.md"), &note(i, &body));
+        }
+        vault.ok(&["init", "--search", "qmd"]);
+        vault.ok(&["index"]);
+        answer_with_note_2(&vault);
+        forget_calls(&vault);
+        set_status(&vault, &status_with(20, 0, 20));
+        vault
+    };
+
+    let long_vault = make_vault(true);
+    let long_out = long_vault.kbx_with(
+        &["suggest", "--judge", "none", "--embed", "auto"],
+        &[("KBX_EMBED_AUTO_MINUTES", "0.12")],
+    );
+    assert!(long_out.status.success(), "{}", stderr(&long_out));
+    assert_eq!(
+        count(&long_vault, "embed"),
+        0,
+        "long notes (~150 chunks) must not wait past the 7.2s auto limit:\n{}",
+        stderr(&long_out)
+    );
+    assert!(
+        stderr(&long_out).contains("going on without"),
+        "{}",
+        stderr(&long_out)
+    );
+
+    let short_vault = make_vault(false);
+    let short_out = short_vault.kbx_with(
+        &["suggest", "--judge", "none", "--embed", "auto"],
+        &[("KBX_EMBED_AUTO_MINUTES", "0.12")],
+    );
+    assert!(short_out.status.success(), "{}", stderr(&short_out));
+    assert_eq!(
+        count(&short_vault, "embed"),
+        1,
+        "short notes (~20 chunks) fit under the 7.2s auto limit and should embed:\n{}",
+        stderr(&short_out)
+    );
 }
 
 #[test]
