@@ -81,6 +81,9 @@ pub struct IndexReport {
     /// Duplicate `id`s seen in this run, with the winning path kept and the
     /// losing paths skipped.
     pub duplicates: BTreeMap<String, DuplicateId>,
+    /// True when the run rebuilt the whole index because `pipeline_version`
+    /// changed after a kbx upgrade (not on first build or `--full` alone).
+    pub rebuilt_for_upgrade: bool,
 }
 
 /// Files sharing one `id`: the winner kept in the index and the paths skipped.
@@ -237,8 +240,8 @@ pub fn index_vault(
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     let types_hash = defaults_hash(defaults);
-    let stale = meta(&tx, "pipeline_version")?.is_some_and(|v| v != PIPELINE_VERSION)
-        || meta(&tx, TYPE_DEFAULTS)?.is_some_and(|v| v != types_hash);
+    let pipeline_changed = meta(&tx, "pipeline_version")?.is_some_and(|v| v != PIPELINE_VERSION);
+    let stale = pipeline_changed || meta(&tx, TYPE_DEFAULTS)?.is_some_and(|v| v != types_hash);
     let selection = if stale {
         vec![Selected::whole_vault(vault)]
     } else {
@@ -300,6 +303,7 @@ pub fn index_vault(
 
     let dirty = run.dirty;
     let mut report = run.report;
+    report.rebuilt_for_upgrade = pipeline_changed;
     if dirty || rebuild || meta(&tx, "ontology_hash")?.as_deref() != Some(&ontology_hash) {
         relink(&tx, &ontology)?;
     }
