@@ -12,7 +12,7 @@ use candle_nn::VarBuilder;
 use candle_transformers::models::bert::{BertModel, Config};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
-use tokenizers::{PaddingParams, Tokenizer, TruncationParams};
+use tokenizers::{Encoding, Tokenizer, TruncationParams};
 
 /// Names a folder holding the model's files, to use instead of downloading
 /// them: for a machine with no network, and for the tests.
@@ -27,8 +27,16 @@ const MAX_CHARS: usize = 8000;
 /// The most a BERT model can read.
 const MAX_TOKENS: usize = 512;
 
-/// Texts per forward pass.
+/// Maximum texts per forward pass.
 const BATCH: usize = 16;
+
+/// Cap on `batch_size * max_seq_len^2` per forward pass.
+///
+/// BERT self-attention allocates `[batch, heads, seq_len, seq_len]` tensors
+/// (at 12 heads and F32, `524_288` elements is ~25 MB per intermediate instead
+/// of ~201 MB at fixed `BATCH = 16` × 512 tokens). Short sections (`<= 181`
+/// tokens) still run full `BATCH = 16`; 512-token sections run in pairs.
+const MAX_ATTN_ELEMENTS: usize = 524_288;
 
 /// How long a silent connection is given, so that no network fails quickly.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -212,6 +220,7 @@ pub struct BertEmbedder {
     id: String,
     model: BertModel,
     tokenizer: Tokenizer,
+    pad_id: u32,
     pooling: Pooling,
     query_prefix: &'static str,
 }
@@ -226,7 +235,9 @@ impl BertEmbedder {
 
         let mut tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
             .map_err(|error| failed(error.to_string()))?;
-        tokenizer.with_padding(Some(PaddingParams::default()));
+        // Padding is applied per dynamic sub-batch in `forward_batch` so long
+        // sequences don't blow up attention tensors or pad short neighbours.
+        tokenizer.with_padding(None);
         let truncation = TruncationParams {
             max_length: MAX_TOKENS,
             ..TruncationParams::default()
@@ -241,32 +252,34 @@ impl BertEmbedder {
         let weights =
             unsafe { VarBuilder::from_mmaped_safetensors(&weights, DType::F32, &Device::Cpu) };
         let weights = weights.map_err(|error| failed(error.to_string()))?;
+        let pad_id = config.pad_token_id as u32;
         let bert = BertModel::load(weights, &config).map_err(|e| failed(e.to_string()))?;
         Ok(BertEmbedder {
             id: model.id(),
             model: bert,
             tokenizer,
+            pad_id,
             pooling: model.pooling,
             query_prefix: model.query_prefix,
         })
     }
 
-    fn batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+    fn forward_batch(&self, batch: &[&Encoding]) -> Result<Vec<Vec<f32>>, EmbedError> {
         let run = |error: String| EmbedError::Run(error);
-        let cut: Vec<&str> = texts.iter().map(|text| clipped(text)).collect();
-        let encodings = self
-            .tokenizer
-            .encode_batch(cut, true)
-            .map_err(|error| run(error.to_string()))?;
+        let width = batch.iter().map(|e| e.len()).max().unwrap_or(0).max(1);
+        let rows = batch.len();
+        let mut flat_ids = vec![self.pad_id; rows * width];
+        let mut flat_mask = vec![0u32; rows * width];
+        for (row, encoding) in batch.iter().enumerate() {
+            let offset = row * width;
+            let ids = encoding.get_ids();
+            let mask = encoding.get_attention_mask();
+            flat_ids[offset..offset + ids.len()].copy_from_slice(ids);
+            flat_mask[offset..offset + mask.len()].copy_from_slice(mask);
+        }
         let tensors = || -> candle_core::Result<Vec<Vec<f32>>> {
-            let rows = |ids: &dyn Fn(usize) -> Vec<u32>| {
-                let rows: Vec<Tensor> = (0..encodings.len())
-                    .map(|row| Tensor::new(ids(row), &Device::Cpu))
-                    .collect::<candle_core::Result<_>>()?;
-                Tensor::stack(&rows, 0)
-            };
-            let ids = rows(&|row| encodings[row].get_ids().to_vec())?;
-            let mask = rows(&|row| encodings[row].get_attention_mask().to_vec())?;
+            let ids = Tensor::from_vec(flat_ids, (rows, width), &Device::Cpu)?;
+            let mask = Tensor::from_vec(flat_mask, (rows, width), &Device::Cpu)?;
             let types = ids.zeros_like()?;
             let states = self.model.forward(&ids, &types, Some(&mask))?;
             let pooled = match self.pooling {
@@ -285,16 +298,38 @@ impl Embedder for BertEmbedder {
     }
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
-        let mut vectors = Vec::with_capacity(texts.len());
-        for batch in texts.chunks(BATCH) {
-            vectors.extend(self.batch(batch)?);
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cut: Vec<&str> = texts.iter().map(|text| clipped(text)).collect();
+        let encodings = self
+            .tokenizer
+            .encode_batch(cut, true)
+            .map_err(|error| EmbedError::Run(error.to_string()))?;
+
+        // Group by actual token length so short sections never share padding
+        // with long ones and attention memory stays bounded.
+        let mut order: Vec<usize> = (0..encodings.len()).collect();
+        order.sort_by_key(|&i| (encodings[i].len(), i));
+        let sorted_lens: Vec<usize> = order.iter().map(|&i| encodings[i].len()).collect();
+
+        let mut vectors = vec![Vec::new(); texts.len()];
+        for range in plan_batches(&sorted_lens) {
+            let batch: Vec<&Encoding> = order[range.clone()]
+                .iter()
+                .map(|&i| &encodings[i])
+                .collect();
+            let out = self.forward_batch(&batch)?;
+            for (&orig_idx, vec) in order[range].iter().zip(out) {
+                vectors[orig_idx] = vec;
+            }
         }
         Ok(vectors)
     }
 
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
         let query = format!("{}{text}", self.query_prefix);
-        let vectors = self.batch(&[&query])?;
+        let vectors = self.embed(&[&query])?;
         vectors
             .into_iter()
             .next()
@@ -302,10 +337,55 @@ impl Embedder for BertEmbedder {
     }
 }
 
+/// Partitions a slice of non-decreasing sequence lengths into contiguous
+/// sub-batches respecting [`BATCH`] and [`MAX_ATTN_ELEMENTS`].
+fn plan_batches(sorted_lengths: &[usize]) -> Vec<std::ops::Range<usize>> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    while start < sorted_lengths.len() {
+        let mut end = start + 1;
+        while end < sorted_lengths.len() && end - start < BATCH {
+            let max_len = sorted_lengths[end].max(1);
+            let next_count = end - start + 1;
+            if next_count.saturating_mul(max_len).saturating_mul(max_len) > MAX_ATTN_ELEMENTS {
+                break;
+            }
+            end += 1;
+        }
+        batches.push(start..end);
+        start = end;
+    }
+    batches
+}
+
 /// `text` up to [`MAX_CHARS`], on a character boundary.
 fn clipped(text: &str) -> &str {
     match text.char_indices().nth(MAX_CHARS) {
         Some((at, _)) => &text[..at],
         None => text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BATCH, MAX_TOKENS, plan_batches};
+
+    #[test]
+    fn plan_batches_keeps_short_sequences_full_and_shrinks_long_ones() {
+        let short = vec![64; 32];
+        let planned = plan_batches(&short);
+        assert_eq!(planned, vec![0..BATCH, BATCH..32]);
+
+        let long = vec![MAX_TOKENS; 5];
+        let planned = plan_batches(&long);
+        assert_eq!(planned, vec![0..2, 2..4, 4..5]);
+
+        // Mixed sorted lengths never let a 512-token item drag a full 16-batch.
+        let mut mixed = vec![32; 10];
+        mixed.extend([MAX_TOKENS; 3]);
+        let planned = plan_batches(&mixed);
+        assert_eq!(planned[0], 0..10);
+        assert_eq!(planned[1], 10..12);
+        assert_eq!(planned[2], 12..13);
     }
 }

@@ -39,6 +39,17 @@ const QUERY_TERMS: usize = 32;
 /// The usual constant of reciprocal rank fusion.
 const FUSION_K: f64 = 60.0;
 
+/// Rough character-to-token ratio for English markdown.
+const CHARS_PER_TOKEN: f64 = 4.0;
+const MIN_EST_TOKENS: f64 = 16.0;
+const MAX_EST_TOKENS: f64 = 512.0;
+
+/// Calibrated token-work units per second on CPU with Accelerate:
+/// linear projection/FFN cost (`t`) plus quadratic attention (`t^2 / 512`).
+/// Matches ~70–85 sections/s on short (~64-token) notes and ~24 sections/s on
+/// multi-paragraph real notes (avg ~180 tokens, p99 512 tokens).
+const WORK_UNITS_PER_SECOND: f64 = 6_500.0;
+
 /// What [`SearchIndex::sync`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Synced {
@@ -103,6 +114,26 @@ impl SearchIndex {
             false => 0,
         };
         Ok((embedded, total))
+    }
+
+    /// Estimated seconds to embed all sections currently lacking a vector for
+    /// `model`, weighted by each section's text length (capped at 512 tokens).
+    pub fn unembedded_seconds(&self, model: &str) -> rusqlite::Result<f64> {
+        let query = match self.stored_model()?.as_deref() == Some(model) {
+            true => {
+                "SELECT length(terms.text) FROM texts JOIN terms ON terms.rowid = texts.id
+                 WHERE texts.vector IS NULL"
+            }
+            false => "SELECT length(text) FROM terms",
+        };
+        let mut statement = self.connection.prepare(query)?;
+        let mut rows = statement.query([])?;
+        let mut work = 0.0;
+        while let Some(row) = rows.next()? {
+            let len: i64 = row.get(0)?;
+            work += section_work(len.max(0) as usize);
+        }
+        Ok(work / WORK_UNITS_PER_SECOND)
     }
 
     /// Brings the index up to the graph. `embedder`'s vectors are kept next to
@@ -207,33 +238,48 @@ impl SearchIndex {
     }
 
     /// Longest last, so that a batch's texts are about the same length, which
-    /// is what padding costs. Each batch is committed: stopping keeps the work.
+    /// is what padding costs. Only row ids are held in memory; texts are read
+    /// one `EMBED_BATCH` at a time and each batch is committed so stopping
+    /// keeps the work.
     fn embed_missing(
         &self,
         embedder: &dyn Embedder,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<usize, SyncError> {
-        let mut statement = self.connection.prepare(
-            "SELECT texts.id, terms.text FROM texts JOIN terms ON terms.rowid = texts.id
-             WHERE texts.vector IS NULL ORDER BY length(terms.text), texts.id",
-        )?;
-        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        let missing: Vec<(i64, String)> = rows.collect::<rusqlite::Result<_>>()?;
+        let missing_ids: Vec<i64> = {
+            let mut statement = self.connection.prepare(
+                "SELECT texts.id FROM texts JOIN terms ON terms.rowid = texts.id
+                 WHERE texts.vector IS NULL ORDER BY length(terms.text), texts.id",
+            )?;
+            let rows = statement.query_map([], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
 
         let mut done = 0;
-        for batch in missing.chunks(EMBED_BATCH) {
-            let texts: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
-            let vectors = embedder.embed(&texts)?;
+        let mut batch_texts: Vec<String> = Vec::with_capacity(EMBED_BATCH);
+        for ids in missing_ids.chunks(EMBED_BATCH) {
+            batch_texts.clear();
+            {
+                let mut fetch = self
+                    .connection
+                    .prepare_cached("SELECT text FROM terms WHERE rowid = ?")?;
+                for &id in ids {
+                    let text: String = fetch.query_row([id], |row| row.get(0))?;
+                    batch_texts.push(text);
+                }
+            }
+            let refs: Vec<&str> = batch_texts.iter().map(String::as_str).collect();
+            let vectors = embedder.embed(&refs)?;
             let transaction = self.connection.unchecked_transaction()?;
-            for ((id, _), vector) in batch.iter().zip(&vectors) {
+            for (&id, vector) in ids.iter().zip(&vectors) {
                 transaction.execute(
                     "UPDATE texts SET vector = ? WHERE id = ?",
                     params![bytes(vector), id],
                 )?;
             }
             transaction.commit()?;
-            done += batch.len();
-            progress(done, missing.len());
+            done += ids.len();
+            progress(done, missing_ids.len());
         }
         Ok(done)
     }
@@ -522,9 +568,27 @@ impl Search for BuiltinSearch {
     }
 }
 
+/// Relative embedding work for a section of `bytes` characters, combining
+/// linear token work and quadratic self-attention up to [`MAX_EST_TOKENS`].
+fn section_work(bytes: usize) -> f64 {
+    let tokens = (bytes as f64 / CHARS_PER_TOKEN).clamp(MIN_EST_TOKENS, MAX_EST_TOKENS);
+    tokens + (tokens * tokens) / MAX_EST_TOKENS
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{QUERY_TERMS, match_query};
+    use super::{QUERY_TERMS, WORK_UNITS_PER_SECOND, match_query, section_work};
+
+    #[test]
+    fn length_weighted_estimate_scales_up_for_long_sections() {
+        let short_1000 = 1000.0 * section_work(200) / WORK_UNITS_PER_SECOND;
+        let long_1000 = 1000.0 * section_work(2_500) / WORK_UNITS_PER_SECOND;
+        // 512-token sections take far longer than ~50-token sections.
+        assert!(short_1000 < 15.0, "short_1000={short_1000}");
+        assert!(long_1000 > 120.0, "long_1000={long_1000}");
+        // Beyond 512 tokens (~2048 chars), truncation caps the cost.
+        assert_eq!(section_work(2_500), section_work(200_000));
+    }
 
     #[test]
     fn a_long_query_keeps_its_longest_words() {

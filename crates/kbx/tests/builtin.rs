@@ -516,3 +516,51 @@ fn a_folder_excluded_later_leaves_the_search_index_at_the_next_suggest() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(terms(&vault), 0);
 }
+
+#[test]
+fn auto_embed_accounts_for_section_length_when_deciding_to_wait() {
+    let make = |body: &str| {
+        let vault = Fixture::bare(FakePath::empty());
+        for i in 1..=12u32 {
+            let id = common::id(i);
+            let note =
+                format!("---\nid: {id}\ntype: Concept\ntitle: Note {i}\n---\n\n{body} ({i})\n");
+            vault.write(&format!("notes/n{i}.md"), &note);
+        }
+        vault.ok(&["init"]);
+        vault.ok(&["index"]);
+        vault
+    };
+
+    let short = make("Brief note about token buckets.");
+    let long_body = "token buckets rate limiting burst traffic ".repeat(80);
+    let long = make(&long_body);
+
+    // 12 short sections (~0.07 s) fit under 0.01 min (0.6 s); 12 long sections
+    // (~1.9 s) exceed it, so `--embed auto` skips embedding the long vault.
+    let run = |vault: &Fixture| {
+        let home = vault.root().join(".home");
+        let home = home.to_str().unwrap();
+        let env = [
+            ("KBX_EMBED_AUTO_MINUTES", "0.01"),
+            ("KBX_MODEL_DIR", TINY_MODEL),
+            ("KBX_MODEL_URL", CLOSED_PORT),
+            ("HOME", home),
+            ("XDG_CACHE_HOME", home),
+        ];
+        vault.kbx_with(&KNN, &env)
+    };
+
+    let out_short = run(&short);
+    assert!(out_short.status.success(), "{}", stderr(&out_short));
+    assert_eq!(vectors(&short).1, 0, "short sections should embed");
+
+    let out_long = run(&long);
+    assert!(out_long.status.success(), "{}", stderr(&out_long));
+    assert!(
+        stderr(&out_long).contains("sections have no vector yet"),
+        "{}",
+        stderr(&out_long)
+    );
+    assert_eq!(vectors(&long).0, 0, "long sections should skip embed");
+}
