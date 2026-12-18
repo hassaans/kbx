@@ -154,9 +154,18 @@ impl Search for QmdSearch {
             let failure = "no qmd collections are configured; run `kbx init`";
             return Err(SearchError::Failed(failure.to_string()));
         }
-        let (Query::Text(text) | Query::Note { text, .. }) = query;
         // qmd reads a query of several lines as a typed query document.
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        // `qmd search` ANDs every term in FTS5, so passing a whole note excerpt
+        // matches only the note itself; pick its most distinctive words instead.
+        let text = match (self.command, query) {
+            ("search", Query::Note { text, .. }) => keyword_terms(text),
+            (_, Query::Text(text) | Query::Note { text, .. }) => {
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            }
+        };
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let mut command = Command::new(&self.bin);
         command.args(["--index", &self.index]);
@@ -242,6 +251,34 @@ fn snippet_line(snippet: &str) -> Option<usize> {
     Some(first + body.take_while(|line| line.trim().is_empty()).count())
 }
 
+/// Words kept for `qmd search` on a note: `qmd search` ANDs every term in FTS5,
+/// so a handful of long, distinctive words finds neighbours without over-constraining.
+const KEYWORD_TERMS: usize = 3;
+
+/// Longest token kept as a keyword, skipping hashes, UUIDs and URLs.
+const MAX_KEYWORD_LEN: usize = 24;
+
+/// Picks up to [`KEYWORD_TERMS`] longest distinct words from `text`, falling
+/// back to whitespace-collapsed `text` when no qualifying word exists.
+fn keyword_terms(text: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| {
+            let len = w.chars().count();
+            (3..=MAX_KEYWORD_LEN).contains(&len) && w.chars().any(char::is_alphabetic)
+        })
+        .map(str::to_lowercase)
+        .filter(|w| seen.insert(w.clone()))
+        .collect();
+    if words.is_empty() {
+        return text.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    words.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then(a.cmp(b)));
+    words.truncate(KEYWORD_TERMS);
+    words.join(" ")
+}
+
 /// A path the way qmd stores it, which folds case and turns each run of other
 /// characters into a dash, so that a note's path and its hit can be compared.
 fn handle(path: &str) -> String {
@@ -260,7 +297,15 @@ fn handle(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{handle, json_array, snippet_line};
+    use super::{handle, json_array, keyword_terms, snippet_line};
+
+    #[test]
+    fn keyword_terms_picks_the_three_longest_distinct_words() {
+        let excerpt = "Token buckets and rate limiting prevent bursty traffic overload; \
+                       token buckets also skip 0123456789abcdef0123456789abcdef hashes.";
+        assert_eq!(keyword_terms(excerpt), "limiting overload buckets");
+        assert_eq!(keyword_terms("a b"), "a b");
+    }
 
     #[test]
     fn handle_folds_a_path_and_its_qmd_form_together() {

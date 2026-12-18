@@ -90,7 +90,9 @@ note: 80050 documents (about 256160 chunks) have no vector yet, about 3.6 hours 
 
 Going without means the search index's text is still brought up to date, with `qmd
 update` or the BM25 table. Search then uses the vectors that exist, and notes without one
-can be found by keyword alone. The summary says how much that was:
+can be found by keyword alone. On QMD, when the index has no vectors at all, kbx calls
+`qmd search` instead of `qmd query`, so it skips loading QMD's local models. The summary
+says how much that was:
 
 ```
 vectors: 1200 of 80050 documents (1%); the rest can be found by keyword alone

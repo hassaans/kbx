@@ -42,7 +42,7 @@ fn fake_qmd() -> FakePath {
 shift 2
 case "$1" in
 status) /bin/cat '{dir}/status' ;;
-query) /bin/cat '{dir}/answer.json' ;;
+query|search) /bin/cat '{dir}/answer.json' ;;
 update) [ ! -f '{dir}/update-fails' ] ;;
 esac"#
         ),
@@ -284,7 +284,7 @@ fn a_named_index_that_changed_repeats_the_searches() {
     suggest(&vault);
     assert_eq!(count(&vault, "query"), 0);
 
-    let status = STATUS.replace("2 embedded", "0 embedded");
+    let status = STATUS.replace("2 embedded", "3 embedded");
     fs::write(vault.path.dir().join("status"), status).unwrap();
     suggest(&vault);
     assert_eq!(count(&vault, "query"), 2);
@@ -365,10 +365,29 @@ fn a_large_pending_embed_is_estimated_and_not_waited_for() {
         1,
         "keywords still have to be current"
     );
-    assert_eq!(count(&vault, "query"), 2);
+    assert_eq!(count(&vault, "query"), 0, "no vectors, so no model search");
+    assert_eq!(count(&vault, "search"), 2);
     let said = stdout(&output);
     assert!(said.contains("vectors: 0 of 80000 documents"), "{said}");
     assert_eq!(knn_pairs(&vault).len(), 1, "keyword results still count");
+}
+
+#[test]
+fn zero_vectors_reports_zero_embedded_even_with_duplicate_docs_and_uses_qmd_search() {
+    let vault = vault();
+    // 240 duplicate/empty docs are absent from Pending, yet Vectors is still 0.
+    set_status(&vault, &status_with(4_864, 0, 4_624));
+
+    let output = vault.kbx(&["suggest", "--judge", "none", "--embed", "skip"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(count(&vault, "embed"), 0);
+    assert_eq!(count(&vault, "query"), 0);
+    assert_eq!(count(&vault, "search"), 2);
+    let said = stdout(&output);
+    assert!(
+        said.contains("vectors: 0 of 4864 documents (0%)"),
+        "expected 0 embedded when Vectors is 0, got:\n{said}"
+    );
 }
 
 #[test]
@@ -453,14 +472,44 @@ fn what_a_half_embedded_index_finds_is_not_kept() {
     suggest(&vault);
     assert_eq!(count(&vault, "update"), 1);
     assert_eq!(count(&vault, "embed"), 0);
-    assert_eq!(count(&vault, "query"), 2, "nothing was cached");
+    assert_eq!(count(&vault, "query"), 0);
+    assert_eq!(count(&vault, "search"), 2, "nothing was cached");
 
     // Finished by hand: the cache takes over from here.
     set_status(&vault, STATUS);
     suggest(&vault);
+    assert_eq!(
+        count(&vault, "query"),
+        2,
+        "vector run does not reuse keyword results"
+    );
     forget_calls(&vault);
     suggest(&vault);
     assert_eq!(embedding_calls(&vault), 0);
+}
+
+#[test]
+fn keyword_only_results_on_a_named_index_do_not_poison_the_vector_cache() {
+    let vault = vault();
+    let config = fs::read_to_string(vault.root().join(".kbx/kbx.toml")).unwrap();
+    let named = config.replace(
+        "qmd = { bin = \"qmd\",",
+        "qmd = { index = \"shared\", bin = \"qmd\",",
+    );
+    vault.write(".kbx/kbx.toml", &named);
+
+    // First run sees 0 vectors: uses `qmd search` and leaves the cache empty.
+    set_status(&vault, &status_with(2, 0, 2));
+    suggest(&vault);
+    assert_eq!(count(&vault, "search"), 2);
+    assert_eq!(count(&vault, "query"), 0);
+    forget_calls(&vault);
+
+    // Once vectors appear, `qmd query` runs rather than serving stale keyword hits.
+    set_status(&vault, STATUS);
+    suggest(&vault);
+    assert_eq!(count(&vault, "query"), 2);
+    assert_eq!(count(&vault, "search"), 0);
 }
 
 #[test]

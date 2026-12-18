@@ -286,12 +286,21 @@ fn qmd_backend(
             cache = None;
         }
     }
-    let qmd_search = QmdSearch::new(
+    // With no vectors in qmd, `qmd query` still loads all local GGUF models
+    // per call; use BM25-only `qmd search` and keep it out of the vector cache.
+    let keyword_only = status.as_ref().and_then(qmd::Status::has_vectors) == Some(false);
+    if keyword_only {
+        cache = None;
+    }
+    let mut qmd_search = QmdSearch::new(
         qmd::program(project),
         project.qmd_index(),
         roots.clone(),
         graph,
     )?;
+    if keyword_only {
+        qmd_search = qmd_search.keyword_only();
+    }
     let search: Box<dyn Search> = match cache {
         Some(cache) => {
             let inner = Box::new(qmd_search);
