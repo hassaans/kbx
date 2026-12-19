@@ -9,6 +9,14 @@ use crate::{Candidate, GenError, Generator, Scope};
 /// What a hub counts for, next to any other shared neighbour.
 const HUB_DAMPING: f64 = 0.1;
 
+/// Maximum neighbours a shared node may have before `CommonNeighbors`,
+/// `AdamicAdar`, and `TwoHopBridge` skip expanding its `O(d^2)` pairwise
+/// cartesian product (matching `MAX_INLINE_REACH = 200` in `snapshot.rs`).
+/// On large vaults, a single Company/Account/Index node with thousands of
+/// incoming typed edges carries negligible co-link signal (`0.1 / ln(d)`) and
+/// would otherwise allocate tens of millions of pairs in memory.
+pub const MAX_SHARED_HUB_DEGREE: usize = 200;
+
 /// The one relation a hub may bridge (§5).
 const PART_OF: &str = "part_of";
 
@@ -33,7 +41,12 @@ impl Generator for CommonNeighbors {
 
     fn run(&self, g: &Graph, scope: &Scope<'_>) -> Result<Vec<Candidate>, GenError> {
         let snapshot = load(g, scope)?;
-        Ok(from_shared(&snapshot, scope.mention_weight, |_| 1.0))
+        Ok(from_shared(
+            &snapshot,
+            scope.note,
+            scope.mention_weight,
+            |_| 1.0,
+        ))
     }
 }
 
@@ -49,9 +62,12 @@ impl Generator for AdamicAdar {
     fn run(&self, g: &Graph, scope: &Scope<'_>) -> Result<Vec<Candidate>, GenError> {
         let snapshot = load(g, scope)?;
         // A shared neighbour has at least two neighbours, so ln is above 0.
-        Ok(from_shared(&snapshot, scope.mention_weight, |degree| {
-            1.0 / (degree as f64).ln()
-        }))
+        Ok(from_shared(
+            &snapshot,
+            scope.note,
+            scope.mention_weight,
+            |degree| 1.0 / (degree as f64).ln(),
+        ))
     }
 }
 
@@ -63,6 +79,7 @@ impl Generator for AdamicAdar {
 /// multiplies what it's worth by `mention_weight`.
 fn from_shared(
     snapshot: &Snapshot,
+    focus_note: Option<&str>,
     mention_weight: f64,
     worth: impl Fn(usize) -> f64,
 ) -> Vec<Candidate> {
@@ -76,12 +93,38 @@ fn from_shared(
         let typed_ends = ends(snapshot.neighbors.get(via), 0);
         let inline_ends = ends(snapshot.inline.get(via), 1);
         let mut members: Vec<_> = typed_ends.chain(inline_ends).collect();
+        if focus_note.is_none() && members.len() > MAX_SHARED_HUB_DEGREE {
+            continue;
+        }
         members.sort_unstable();
         let typed = match snapshot.hubs.contains(via) {
             true => worth(snapshot.degree(via)) * HUB_DAMPING,
             false => worth(snapshot.degree(via)),
         };
         let loose = worth(snapshot.reach(via));
+
+        if let Some(wanted) = focus_note {
+            let Some(&(_, inline_w)) = members.iter().find(|(id, _)| *id == wanted) else {
+                continue;
+            };
+            for &(other, inline_o) in &members {
+                if other == wanted || snapshot.linked(wanted, other) {
+                    continue;
+                }
+                let pair = if wanted <= other {
+                    (wanted, other)
+                } else {
+                    (other, wanted)
+                };
+                let value = match inline_w + inline_o {
+                    0 => typed,
+                    inline => loose * mention_weight.powi(inline),
+                };
+                shared.entry(pair).or_default().push((via, value));
+            }
+            continue;
+        }
+
         for (i, (a, inline_a)) in members.iter().enumerate() {
             for (b, inline_b) in &members[i + 1..] {
                 if !snapshot.linked(a, b) {
@@ -140,6 +183,28 @@ impl Generator for TwoHopBridge {
 
         let mut bridged: BTreeMap<(&str, &str), (f64, Vec<&str>)> = BTreeMap::new();
         for (via, sources) in &into {
+            if scope.note.is_none() && sources.len() > MAX_SHARED_HUB_DEGREE {
+                continue;
+            }
+            if let Some(wanted) = scope.note {
+                let Some(&weight_w) = sources.get(wanted) else {
+                    continue;
+                };
+                for (&other, &weight_o) in sources {
+                    if other == wanted || snapshot.linked(wanted, other) {
+                        continue;
+                    }
+                    let pair = if wanted <= other {
+                        (wanted, other)
+                    } else {
+                        (other, wanted)
+                    };
+                    let bridge = bridged.entry(pair).or_default();
+                    bridge.0 += weight_w * weight_o;
+                    bridge.1.push(via);
+                }
+                continue;
+            }
             let sources: Vec<_> = sources.iter().collect();
             for (i, (a, weight_a)) in sources.iter().enumerate() {
                 for (b, weight_b) in &sources[i + 1..] {

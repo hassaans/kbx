@@ -330,3 +330,58 @@ fn contradiction_pair_proposes_same_class_high_similarity_notes_sharing_mentions
     assert!(vec_pair.score >= pair.score);
     assert_eq!(vec_pair.features["similarity"], 0.91);
 }
+
+#[test]
+fn mega_hubs_do_not_explode_structural_generators_or_schema_gap() {
+    use kbx_gen::{AdamicAdar, CommonNeighbors, MAX_SHARED_HUB_DEGREE, SchemaGap, TwoHopBridge};
+
+    // 260 notes all pointing via typed `part_of` to one mega-hub (> MAX_SHARED_HUB_DEGREE = 200).
+    let mut files = vec![(
+        "entities/mega.md".to_string(),
+        "---\nid: entity-mega\ntype: Entity\ntitle: Mega Company\n---\nMega hub.\n".to_string(),
+    )];
+    for i in 0..(MAX_SHARED_HUB_DEGREE + 60) {
+        files.push((
+            format!("items/i-{i:03}.md"),
+            format!(
+                "---\nid: item-{i:03}\ntype: Procedure\ntitle: Item {i}\npart_of: [\"[[entity-mega]]\"]\n---\nItem {i}.\n"
+            ),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    let (dir, graph, ontology) = make_vault(&refs);
+    let scope = Scope {
+        vault: dir.path(),
+        ontology: &ontology,
+        note: None,
+        mention_weight: 0.25,
+    };
+
+    // Structural generators skip the mega-hub instead of allocating O(d^2) pairs.
+    assert!(CommonNeighbors.run(&graph, &scope).unwrap().is_empty());
+    assert!(AdamicAdar.run(&graph, &scope).unwrap().is_empty());
+    assert!(TwoHopBridge.run(&graph, &scope).unwrap().is_empty());
+
+    // Focused `--note` query still works in O(d) even through a mega-hub!
+    let focused = Scope {
+        note: Some("item-000"),
+        ..scope
+    };
+    let focused_pairs = CommonNeighbors.run(&graph, &focused).unwrap();
+    assert_eq!(focused_pairs.len(), MAX_SHARED_HUB_DEGREE + 59);
+
+    // SchemaGap stays bounded by budget instead of producing N^2 pairs across the whole scope.
+    let budget = Budget {
+        per_note: 5,
+        per_run: 50,
+    };
+    let gaps = SchemaGap.run_within(&graph, &scope, budget).unwrap();
+    assert!(
+        gaps.len() <= budget.per_run * 2,
+        "expected bounded schema_gap pairs, got {}",
+        gaps.len()
+    );
+}
