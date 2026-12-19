@@ -173,9 +173,13 @@ enum Command {
         /// Score each generator's precision and recall against the reviews
         /// table, and change nothing.
         #[arg(long, conflicts_with_all = [
-            "note", "judge", "budget", "stage", "batch", "budget_usd", "embed", "dry_run",
+            "note", "judge", "budget", "stage", "batch", "budget_usd", "embed", "dry_run", "types",
         ])]
         eval: bool,
+        /// Propose ontology classes for untyped notes using neighbor edges,
+        /// folder priors, and local vector kNN, stored in `.kbx/graph.sqlite`.
+        #[arg(long, conflicts_with_all = ["stage", "eval"])]
+        types: bool,
     },
     /// Score judge backends and models against human labels, or prepare the
     /// pairs to label. See docs/judge-bakeoff.md.
@@ -249,9 +253,41 @@ enum Command {
         /// Print the queue as JSON and change nothing.
         #[arg(long)]
         json: bool,
-        /// List the relations accepted and kept in .kbx instead.
+        /// List the relations (or types with `--types`) accepted and kept in .kbx instead.
         #[arg(long)]
         accepted: bool,
+        /// Show pending (or `--accepted`) node type proposals instead of link candidates.
+        #[arg(long)]
+        types: bool,
+    },
+    /// Accept proposed (or explicit `--class`) types for untyped notes. Stored
+    /// in `.kbx/` with a preview diff unless `[write] frontmatter = true`.
+    AcceptType {
+        /// Note ids to classify.
+        #[arg(required = true)]
+        notes: Vec<String>,
+        /// Class to assign (overrides or substitutes for a pending proposal).
+        #[arg(long)]
+        class: Option<String>,
+        /// Why, kept in `type_reviews`.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Keep the accepted type in `.kbx/` even with `[write] frontmatter = true`.
+        #[arg(long)]
+        no_write: bool,
+    },
+    /// Reject proposed (or previously accepted) types for notes so they are not
+    /// re-proposed.
+    RejectType {
+        /// Note ids whose proposed type is rejected.
+        #[arg(required = true)]
+        notes: Vec<String>,
+        /// Class rejected, if not the current proposal.
+        #[arg(long)]
+        class: Option<String>,
+        /// Why, kept in `type_reviews`.
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Accept candidates: the relation becomes a graph edge kept in .kbx, its
     /// inverse is derived, and a diff shows what writing it would do. Refused if
@@ -450,6 +486,7 @@ fn main() -> ExitCode {
             embed,
             dry_run,
             eval,
+            types,
         } => suggest::run(suggest::Options {
             note,
             generators,
@@ -461,6 +498,7 @@ fn main() -> ExitCode {
             embed,
             dry_run,
             eval,
+            types,
         }),
         Command::Bakeoff {
             prepare: true,
@@ -506,7 +544,22 @@ fn main() -> ExitCode {
         Command::Hook {
             action: HookAction::Install { force },
         } => hook::install(force),
-        Command::Review { json, accepted } => review::run(json, accepted),
+        Command::Review {
+            json,
+            accepted,
+            types,
+        } => review::run(json, accepted, types),
+        Command::AcceptType {
+            notes,
+            class,
+            reason,
+            no_write,
+        } => review::accept_type(&notes, &class, &reason, no_write),
+        Command::RejectType {
+            notes,
+            class,
+            reason,
+        } => review::reject_type(&notes, &class, &reason),
         Command::Accept {
             cids,
             rel,

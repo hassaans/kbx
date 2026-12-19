@@ -68,6 +68,13 @@ CREATE TABLE IF NOT EXISTS locks (id TEXT PRIMARY KEY, reviewed TEXT, baseline T
 CREATE TABLE IF NOT EXISTS accepted (cid TEXT, src TEXT, dst TEXT, rel TEXT, src_section TEXT,
     dst_section TEXT, decided_at INTEGER, PRIMARY KEY(src, dst, rel));
 CREATE INDEX IF NOT EXISTS accepted_cid ON accepted(cid);
+CREATE TABLE IF NOT EXISTS type_proposals (note_id TEXT PRIMARY KEY, proposed_class TEXT NOT NULL,
+    score REAL NOT NULL, evidence TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS type_reviews (note_id TEXT NOT NULL, class TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK(decision IN ('accept','reject')), reason TEXT,
+    decided_at INTEGER NOT NULL, PRIMARY KEY(note_id, class));
+CREATE TABLE IF NOT EXISTS accepted_types (note_id TEXT PRIMARY KEY, class TEXT NOT NULL,
+    decided_at INTEGER NOT NULL);
 ";
 
 /// A note in the index.
@@ -354,6 +361,14 @@ pub(crate) fn has_candidate_sections(conn: &Connection) -> rusqlite::Result<bool
 pub(crate) fn has_accepted_table(conn: &Connection) -> rusqlite::Result<bool> {
     let tables = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'accepted'";
     Ok(conn.query_row(tables, [], |row| row.get::<_, i64>(0))? > 0)
+}
+
+/// Whether the node type proposal tables (`type_proposals`, `type_reviews`,
+/// `accepted_types`) exist in this database.
+pub fn has_type_tables(conn: &Connection) -> rusqlite::Result<bool> {
+    let tables = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+                  AND name IN ('type_proposals', 'type_reviews', 'accepted_types')";
+    Ok(conn.query_row(tables, [], |row| row.get::<_, i64>(0))? == 3)
 }
 
 /// Whether `candidates` has `accepted_rel`, likewise.

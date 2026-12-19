@@ -116,6 +116,7 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
                 budget_usd: None,
                 dry_run: false,
                 eval: false,
+                types: false,
             };
             if let Err(error) = suggest::run(options) {
                 eprintln!("error: {error}");

@@ -84,6 +84,53 @@ pub fn add_relation(
     Ok(Some(block.with_yaml(yaml)))
 }
 
+/// Sets `type: <class>` in a note's frontmatter, adding fences if the note has
+/// none and mirroring `type` into `qmd.metadata` when present. Returns the
+/// whole new file, or `None` if `type` already equals `class` and the mirror is
+/// current. Preserves comments and key order.
+pub fn set_type(src: &str, class: &str) -> Result<Option<String>, WriteError> {
+    let block = FrontmatterBlock::of(src)?;
+    let mut note = parse_note("", src)?;
+    let old = match serde_yaml::from_str(block.yaml).map_err(ParseError::Yaml)? {
+        Value::Mapping(old) => old,
+        Value::Null => Mapping::new(),
+        _ => return Err(ParseError::NotAMapping.into()),
+    };
+
+    let mut expected = old.clone();
+    let mut yaml = block.yaml.to_string();
+    let already_matches =
+        matches!(old.get("type"), Some(Value::String(existing)) if existing == class);
+    if !already_matches {
+        let all = blocks(&yaml);
+        if let Some(tb) = all.iter().find(|b| b.key == "type") {
+            let end = tb.content_end(&yaml);
+            let eol = eol_at(&yaml, end);
+            let replacement = format!("type: {}{eol}", scalar(class));
+            yaml = format!("{}{replacement}{}", &yaml[..tb.start], &yaml[end..]);
+        } else {
+            let at = all
+                .iter()
+                .find(|b| b.key == "id")
+                .map_or(0, |b| b.content_end(&yaml));
+            let eol = eol_at(&yaml, at);
+            yaml = insert(&yaml, at, &format!("type: {}{eol}", scalar(class)));
+        }
+        expected.insert("type".into(), class.into());
+    }
+    note.class = class.to_string();
+    note.inferred.class = false;
+    if let Some(metadata) = stale_metadata(&note, &old)? {
+        yaml = write_metadata(&yaml, &metadata, &old)?;
+        set_metadata(&mut expected, metadata);
+    }
+    if yaml == block.yaml {
+        return Ok(None);
+    }
+    verify(&yaml, &old, &expected, "type")?;
+    Ok(Some(block.with_yaml(yaml)))
+}
+
 /// A note's text around the YAML between its fences. A note with no fences
 /// has an empty block, with fences to match its first line ending.
 struct FrontmatterBlock<'a> {

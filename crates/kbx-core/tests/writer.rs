@@ -599,3 +599,30 @@ fn an_empty_block_and_one_of_tool_keys_take_a_relation_first() {
         "---\nsee_also: [\"[[b]]\"]\nqmd:\n  x: 1\n---\n"
     );
 }
+
+#[test]
+fn set_type_inserts_updates_and_preserves_comments_and_mirror() {
+    use kbx_core::set_type;
+
+    // Plain markdown without fences gets fences + type.
+    let plain = "# Title\n\nBody.\n";
+    let with_type = set_type(plain, "Concept").unwrap().unwrap();
+    assert_eq!(with_type, "---\ntype: Concept\n---\n# Title\n\nBody.\n");
+    assert_eq!(set_type(&with_type, "Concept").unwrap(), None);
+
+    // Inserts after `id:` and preserves comments and body (and mirrors into qmd.metadata).
+    let no_type = "---\nid: n1\ntitle: One  # keep\n---\nBody.\n";
+    let inserted = set_type(no_type, "Procedure").unwrap().unwrap();
+    assert_eq!(
+        inserted,
+        "---\nid: n1\ntype: Procedure\ntitle: One  # keep\nqmd:\n  metadata: {type: Procedure, tags: []}\n---\nBody.\n"
+    );
+
+    // Replaces existing type in place and updates `qmd.metadata`.
+    let has_old = "---\nid: n1\ntype: legacy\ntitle: One\nqmd:\n  metadata: {type: legacy, tags: []}\n---\nBody.\n";
+    let replaced = set_type(has_old, "Decision").unwrap().unwrap();
+    assert_eq!(
+        replaced,
+        "---\nid: n1\ntype: Decision\ntitle: One\nqmd:\n  metadata: {type: Decision, tags: []}\n---\nBody.\n"
+    );
+}

@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use crate::exclude::{ExcludeError, Excluded, Exclusions, visible_folders};
-use crate::graph::Graph;
+use crate::graph::{Graph, has_type_tables};
 use crate::infer::TypeDefaults;
 use crate::note::{Cause, Note, extract_property_links, parse_note_with, split_frontmatter};
 use crate::ontology::{Ontology, OntologyError, ValueFormat};
@@ -667,6 +667,7 @@ struct Run<'a> {
     now: i64,
     by_path: BTreeMap<String, Indexed>,
     by_id: HashMap<String, String>,
+    accepted_types: HashMap<String, String>,
     report: IndexReport,
     /// Something links resolve against, or a link itself, changed.
     dirty: bool,
@@ -694,6 +695,15 @@ impl<'a> Run<'a> {
             .map(|(path, file)| (file.id.clone(), path.clone()))
             .collect();
         drop(statement);
+        let accepted_types = if has_type_tables(tx)? {
+            let mut stmt = tx.prepare("SELECT note_id, class FROM accepted_types")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<HashMap<_, _>>>()?
+        } else {
+            HashMap::new()
+        };
         Ok(Run {
             tx,
             force,
@@ -702,6 +712,7 @@ impl<'a> Run<'a> {
             now: unix_seconds(SystemTime::now()),
             by_path,
             by_id,
+            accepted_types,
             report: IndexReport::default(),
             dirty: false,
         })
@@ -819,10 +830,22 @@ impl<'a> Run<'a> {
         }
 
         let scope = path.split_once('/').map(|(scope, _)| scope);
+        let effective_class = if note.inferred.class {
+            self.accepted_types
+                .get(&note.id)
+                .map(String::as_str)
+                .unwrap_or(note.class.as_str())
+        } else {
+            if self.accepted_types.remove(&note.id).is_some() {
+                self.tx
+                    .execute("DELETE FROM accepted_types WHERE note_id = ?", [&note.id])?;
+            }
+            note.class.as_str()
+        };
         let stored_class = self
             .ontology
-            .resolve_class(&note.class)
-            .unwrap_or(&note.class);
+            .resolve_class(effective_class)
+            .unwrap_or(effective_class);
         self.tx.execute(
             "INSERT INTO files (path, id, type, title, content_hash, fm_hash, mtime, scope, indexed_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)

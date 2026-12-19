@@ -10,15 +10,17 @@ use std::process::ExitCode;
 use clap::ValueEnum;
 use kbx_core::{
     Exclusions, Graph, IndexOptions, IndexState, JudgeConfig, Ontology, Project,
-    Search as SearchBackend, excluded_notes, index_state, index_vault,
+    Search as SearchBackend, excluded_notes, index_state, index_vault, store_type_proposals,
 };
 use kbx_gen::{
-    Budget, Evaluation, QmdSearch, Run, Scope, Search, SearchCache, estimate_tokens, evaluate,
-    forget_sections, generators, place_sections, store, suggest, vault_state,
+    Budget, Evaluation, QmdSearch, Run, Scope, Search, SearchCache, TypeSuggestOptions,
+    estimate_tokens, evaluate, forget_sections, generators, place_sections, store, suggest,
+    suggest_types, vault_state,
 };
 use kbx_judge::{
     Availability, Judge as Backend, JudgeContext, JudgeId, Plan, Tally, backend, backends,
-    judge_all, pending, pinned_backends, route, view_tokens, views,
+    confirm_type_proposals, first_ready, judge_all, pending, pinned_backends, route, view_tokens,
+    views,
 };
 use tokio::runtime;
 use tracing::warn;
@@ -34,7 +36,7 @@ const BATCH_SIZES: RangeInclusive<usize> = 10..=25;
 const SEARCH_CACHE: &str = "search-cache.sqlite";
 
 /// Who judges the candidates.
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Judge {
     /// The first backend in `judge.order` that is ready.
     Auto,
@@ -61,6 +63,7 @@ pub struct Options {
     pub embed: Embed,
     pub dry_run: bool,
     pub eval: bool,
+    pub types: bool,
 }
 
 pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
@@ -98,6 +101,10 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     }
     if let Some(id) = &options.note {
         crate::find_node(&graph, id)?;
+    }
+
+    if options.types {
+        return run_types(&project, &graph, &ontology, &exclusions, &options, empty);
     }
 
     let wants_knn = |names: &Vec<String>| names.iter().any(|name| name == "qmd_knn");
@@ -685,4 +692,90 @@ fn print_batches(
         );
     }
     Ok(())
+}
+
+/// `kbx suggest --types`: deterministic zero-cost class proposals for untyped
+/// notes using neighbor edges, folder priors, and local vector/search kNN, with
+/// optional batched judge confirmation. Stored in `.kbx/graph.sqlite` without
+/// touching note files.
+fn run_types(
+    project: &Project,
+    graph: &Graph,
+    ontology: &Ontology,
+    exclusions: &Exclusions,
+    options: &Options,
+    empty: bool,
+) -> Result<ExitCode, Box<dyn Error>> {
+    if empty {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let idle = nothing_to_search(project, graph, exclusions)?;
+    let search: Option<Box<dyn Search>> = match (idle, project.config.backend()) {
+        (None, SearchBackend::Builtin) => {
+            builtin::backend(project, graph, true, options.dry_run, options.embed)
+                .ok()
+                .map(|(s, _)| s)
+        }
+        (None, SearchBackend::Qmd) => {
+            qmd_backend(project, graph, true, options.dry_run, options.embed)
+                .ok()
+                .map(|(s, _)| s)
+        }
+        _ => None,
+    };
+
+    let limit = options.budget.unwrap_or(500);
+    let type_opts = TypeSuggestOptions {
+        note: options.note.clone(),
+        limit,
+        search_limit: limit,
+        ..TypeSuggestOptions::default()
+    };
+    let mut proposals = suggest_types(
+        graph,
+        &project.vault,
+        ontology,
+        search.as_deref(),
+        &type_opts,
+    )?;
+
+    if !options.dry_run && options.judge != Judge::None && !proposals.is_empty() {
+        let (candidates, _, named) = eligible(options.judge, &project.config.judge, project);
+        let rt = runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let selection = rt.block_on(first_ready(candidates, None));
+        if let Some(chosen) = selection.chosen {
+            let confirmed = rt.block_on(confirm_type_proposals(
+                chosen.as_ref(),
+                graph,
+                &project.vault,
+                ontology,
+                &mut proposals,
+            ))?;
+            println!(
+                "confirmed {confirmed} type proposals with {} ({})",
+                chosen.id(),
+                chosen.model()
+            );
+        } else if named.is_some() {
+            return Err("the requested judge backend is not ready".into());
+        }
+    }
+
+    if options.dry_run {
+        println!("would propose types for {} notes", proposals.len());
+        for (note_id, class, score, _) in proposals.iter().take(20) {
+            println!("  {note_id} -> {class} ({score:.2})");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let stored = store_type_proposals(graph, &proposals)?;
+    if stored == 0 {
+        println!("no type proposals found");
+    } else {
+        println!("proposed types for {stored} notes; review with `kbx review --types`");
+    }
+    Ok(ExitCode::SUCCESS)
 }
