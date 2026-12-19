@@ -747,7 +747,9 @@ pub fn prepare(options: Preparing) -> Result<ExitCode, Box<dyn Error>> {
             project.searched(&exclusions),
             &graph,
         )?),
-        SearchBackend::Builtin => builtin::backend(&project, &graph, true, true, Embed::Skip)?.0,
+        SearchBackend::Builtin => {
+            builtin::backend(&project, &graph, true, true, Embed::Skip, None)?.0
+        }
     };
     let chosen = generators(options.generators.as_deref(), Some(search))?;
     let scope = Scope {

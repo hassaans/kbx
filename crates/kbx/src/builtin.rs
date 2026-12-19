@@ -1,7 +1,9 @@
 //! Running the built-in search engine for a vault. See `docs/search-engine.md`.
 
+use std::env;
 use std::error::Error;
 use std::io::{self, IsTerminal, Write};
+use std::time::{Duration, Instant};
 
 use kbx_core::{Graph, Project};
 use kbx_gen::{
@@ -9,6 +11,9 @@ use kbx_gen::{
 };
 
 use crate::embedding::{Backlog, Coverage, Embed, Engine};
+
+/// Environment variable overriding `--embed-minutes`.
+const EMBED_MINUTES_VAR: &str = "KBX_EMBED_MINUTES";
 
 /// The engine's index, next to the graph.
 const SEARCH_INDEX: &str = "search-index.sqlite";
@@ -35,6 +40,7 @@ pub fn backend(
     searching: bool,
     read_only: bool,
     embed: Embed,
+    embed_minutes: Option<f64>,
 ) -> Result<Engine, Box<dyn Error>> {
     let path = project.graph.with_file_name(SEARCH_INDEX);
     if read_only {
@@ -63,23 +69,52 @@ pub fn backend(
         chunks: None,
         seconds,
     };
-    let embedding = backlog.count > 0 && embed.waits_for(Some(backlog.seconds));
+    let minutes_cap = embed_minutes.or_else(|| {
+        env::var(EMBED_MINUTES_VAR)
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|m| m.is_finite() && *m > 0.0)
+    });
+    let capped_embed = minutes_cap.is_some() && !matches!(embed, Embed::Skip);
+    let embedding = backlog.count > 0 && (capped_embed || embed.waits_for(Some(backlog.seconds)));
     if backlog.count > 0 {
-        backlog.announce(embedding, "`kbx suggest --embed wait`");
+        if let Some(mins) = minutes_cap
+            && capped_embed
+        {
+            eprintln!(
+                "note: embedding up to {mins:.1}m of {} {SECTIONS}; progress commits every 64 sections",
+                backlog.count
+            );
+        } else {
+            backlog.announce(embedding, "`kbx suggest --embed wait`");
+        }
     }
     let embedder = match embedding {
         true => load_model().map_or_else(say_keywords_only, Some),
         false => None,
     };
     if let Some(model) = &embedder {
+        let start = Instant::now();
+        let deadline = minutes_cap
+            .filter(|_| capped_embed)
+            .map(|mins| start + Duration::from_secs_f64(mins * 60.0));
         let mut progress = Progress::new();
-        index.sync(
+        let synced = index.sync_with_deadline(
             graph,
             &project.vault,
             Some(model.as_ref()),
+            deadline,
             &mut |done, total| progress.report(done, total),
         )?;
         progress.finish();
+        if deadline.is_some() && synced.unembedded > 0 {
+            eprintln!(
+                "note: embedded {} {SECTIONS} in {:.1}s ({} remaining; re-run with `--embed-minutes` to continue)",
+                synced.embedded,
+                start.elapsed().as_secs_f64(),
+                synced.unembedded
+            );
+        }
     }
     let coverage = coverage(&index)?;
     Ok((Box::new(index.searcher(graph, embedder)?), Some(coverage)))

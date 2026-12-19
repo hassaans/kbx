@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kbx_core::{Graph, accepted_relations, cid, locked_notes, suppressed_pairs};
@@ -6,22 +7,24 @@ use rusqlite::{Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value};
 
 use crate::alias::AliasCooccur;
-use crate::knn::QmdKnn;
+use crate::contradiction::ContradictionPair;
+use crate::knn::{MAX_SEARCHES, QmdKnn};
 use crate::prior::TypePairPrior;
 use crate::schema::SchemaGap;
-use crate::search::Search;
+use crate::search::{Hit, Query, Search, SearchError};
 use crate::snapshot::{Snapshot, ordered};
 use crate::structure::{AdamicAdar, CommonNeighbors, TwoHopBridge};
 use crate::{GenError, Generator, Scope};
 
 /// Every generator. The union keeps the direction of the first to find a pair,
 /// so the ones whose direction means something come first.
-const NAMES: [&str; 7] = [
+const NAMES: [&str; 8] = [
     "schema_gap",
     "alias_cooccur",
     "common_neighbors",
     "adamic_adar",
     "two_hop_bridge",
+    "contradiction_pair",
     "qmd_knn",
     "type_pair_prior",
 ];
@@ -117,11 +120,32 @@ pub struct Share {
 #[error("unknown generator {0}; the generators are {list}", list = NAMES.join(", "))]
 pub struct UnknownGenerator(String);
 
+struct SharedSearch(Rc<dyn Search>);
+
+impl Search for SharedSearch {
+    fn search(&self, query: &Query<'_>, limit: usize) -> Result<Vec<Hit>, SearchError> {
+        self.0.search(query, limit)
+    }
+}
+
 /// The generators called `names`, or all of them, in the union's order.
 /// `qmd_knn` needs `search`, and without one is left out of "all of them".
 pub fn generators(
     names: Option<&[String]>,
     search: Option<Box<dyn Search>>,
+) -> Result<Vec<Box<dyn Generator>>, UnknownGenerator> {
+    generators_with_options(names, search, MAX_SEARCHES, false)
+}
+
+/// As [`generators`], configuring `qmd_knn`'s per-run search cap and cursor
+/// rotation. When `knn_rotate` is true (the in-process built-in engine),
+/// `contradiction_pair` also shares the search backend in memory at zero extra
+/// cost; QMD keeps its bounded subprocess cap without extra subprocess calls.
+pub fn generators_with_options(
+    names: Option<&[String]>,
+    search: Option<Box<dyn Search>>,
+    knn_max_searches: usize,
+    knn_rotate: bool,
 ) -> Result<Vec<Box<dyn Generator>>, UnknownGenerator> {
     if let Some(unknown) = names
         .into_iter()
@@ -131,7 +155,7 @@ pub fn generators(
         return Err(UnknownGenerator(unknown.clone()));
     }
     let wanted = |name: &str| names.is_none_or(|names| names.iter().any(|n| n == name));
-    let mut search = search;
+    let shared_search: Option<Rc<dyn Search>> = search.map(Rc::from);
     let mut list: Vec<Box<dyn Generator>> = Vec::new();
     for name in NAMES.into_iter().filter(|name| wanted(name)) {
         match name {
@@ -140,10 +164,22 @@ pub fn generators(
             "common_neighbors" => list.push(Box::new(CommonNeighbors)),
             "adamic_adar" => list.push(Box::new(AdamicAdar)),
             "two_hop_bridge" => list.push(Box::new(TwoHopBridge)),
+            "contradiction_pair" => {
+                if knn_rotate && let Some(rc) = shared_search.as_ref() {
+                    list.push(Box::new(ContradictionPair::with_search(
+                        Rc::clone(rc),
+                        knn_max_searches.min(250),
+                    )));
+                } else {
+                    list.push(Box::new(ContradictionPair::new()));
+                }
+            }
             "type_pair_prior" => list.push(Box::new(TypePairPrior)),
             _ => {
-                if let Some(search) = search.take() {
-                    list.push(Box::new(QmdKnn::new(search)));
+                if let Some(rc) = shared_search.as_ref() {
+                    let knn = QmdKnn::new(Box::new(SharedSearch(Rc::clone(rc))))
+                        .with_limit(knn_max_searches, knn_rotate);
+                    list.push(Box::new(knn));
                 }
             }
         }

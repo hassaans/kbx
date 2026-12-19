@@ -136,12 +136,17 @@ pub struct GeneratorsConfig {
     /// 1. At 0 they read typed edges alone.
     #[serde(deserialize_with = "unit_weight")]
     pub mention_weight: f64,
+    /// Maximum notes searched per `kbx suggest` run by `qmd_knn`. Unset uses
+    /// `1000` for the built-in engine (rotating across runs) and `100` for QMD.
+    #[serde(default)]
+    pub knn_limit: Option<usize>,
 }
 
 impl Default for GeneratorsConfig {
     fn default() -> GeneratorsConfig {
         GeneratorsConfig {
             mention_weight: DEFAULT_MENTION_WEIGHT,
+            knn_limit: None,
         }
     }
 }

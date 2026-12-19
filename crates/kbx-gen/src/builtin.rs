@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::time::Instant;
 
 use kbx_core::Graph;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -146,6 +147,20 @@ impl SearchIndex {
         embedder: Option<&dyn Embedder>,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<Synced, SyncError> {
+        self.sync_with_deadline(g, vault, embedder, None, progress)
+    }
+
+    /// As [`sync`](SearchIndex::sync), stopping cleanly between committed
+    /// `EMBED_BATCH`-sized batches once `deadline` is reached so incremental
+    /// embedding keeps all completed batches without losing work.
+    pub fn sync_with_deadline(
+        &self,
+        g: &Graph,
+        vault: &Path,
+        embedder: Option<&dyn Embedder>,
+        deadline: Option<Instant>,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<Synced, SyncError> {
         let places = places(g)?;
         let (added, removed) = self.sync_texts(vault, &places)?;
         let mut synced = Synced {
@@ -162,7 +177,7 @@ impl SearchIndex {
                     [embedder.id()],
                 )?;
             }
-            synced.embedded = self.embed_missing(embedder, progress)?;
+            synced.embedded = self.embed_missing(embedder, deadline, progress)?;
         }
         let count = "SELECT count(*) FROM texts WHERE vector IS NULL";
         let unembedded: i64 = self.connection.query_row(count, [], |row| row.get(0))?;
@@ -244,8 +259,12 @@ impl SearchIndex {
     fn embed_missing(
         &self,
         embedder: &dyn Embedder,
+        deadline: Option<Instant>,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<usize, SyncError> {
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Ok(0);
+        }
         let missing_ids: Vec<i64> = {
             let mut statement = self.connection.prepare(
                 "SELECT texts.id FROM texts JOIN terms ON terms.rowid = texts.id
@@ -258,6 +277,9 @@ impl SearchIndex {
         let mut done = 0;
         let mut batch_texts: Vec<String> = Vec::with_capacity(EMBED_BATCH);
         for ids in missing_ids.chunks(EMBED_BATCH) {
+            if done > 0 && deadline.is_some_and(|limit| Instant::now() >= limit) {
+                break;
+            }
             batch_texts.clear();
             {
                 let mut fetch = self
@@ -280,6 +302,9 @@ impl SearchIndex {
             transaction.commit()?;
             done += ids.len();
             progress(done, missing_ids.len());
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                break;
+            }
         }
         Ok(done)
     }

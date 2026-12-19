@@ -167,13 +167,22 @@ enum Command {
         /// keywords.
         #[arg(long, value_enum, default_value_t = embedding::Embed::Auto, value_name = "WHEN")]
         embed: embedding::Embed,
+        /// Cap built-in embedding to this many minutes, committing completed
+        /// 64-section batches cleanly before generating candidates. Also reads
+        /// `KBX_EMBED_MINUTES`.
+        #[arg(long, value_name = "MINUTES", value_parser = parse_minutes, conflicts_with = "dry_run")]
+        embed_minutes: Option<f64>,
+        /// Maximum notes searched per run by `qmd_knn` (overrides
+        /// `[generators].knn_limit`; defaults to 1000 for builtin, 100 for QMD).
+        #[arg(long, value_name = "NOTES", value_parser = parse_positive_usize)]
+        knn_limit: Option<usize>,
         /// Print counts and token estimates; leave the database alone.
         #[arg(long, conflicts_with = "embed")]
         dry_run: bool,
         /// Score each generator's precision and recall against the reviews
         /// table, and change nothing.
         #[arg(long, conflicts_with_all = [
-            "note", "judge", "budget", "stage", "batch", "budget_usd", "embed", "dry_run", "types",
+            "note", "judge", "budget", "stage", "batch", "budget_usd", "embed", "embed_minutes", "knn_limit", "dry_run", "types",
         ])]
         eval: bool,
         /// Propose ontology classes for untyped notes using neighbor edges,
@@ -484,6 +493,8 @@ fn main() -> ExitCode {
             batch,
             budget_usd,
             embed,
+            embed_minutes,
+            knn_limit,
             dry_run,
             eval,
             types,
@@ -496,6 +507,8 @@ fn main() -> ExitCode {
             batch,
             budget_usd,
             embed,
+            embed_minutes,
+            knn_limit,
             dry_run,
             eval,
             types,
@@ -915,5 +928,21 @@ fn parse_usd(text: &str) -> Result<f64, String> {
     match text.parse::<f64>() {
         Ok(usd) if usd.is_finite() && usd >= 0.0 => Ok(usd),
         _ => Err(format!("`{text}` isn't an amount in USD")),
+    }
+}
+
+/// Positive finite duration in minutes for `--embed-minutes`.
+fn parse_minutes(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(mins) if mins.is_finite() && mins > 0.0 => Ok(mins),
+        _ => Err(format!("`{text}` isn't a positive number of minutes")),
+    }
+}
+
+/// Positive integer count for `--knn-limit`.
+fn parse_positive_usize(text: &str) -> Result<usize, String> {
+    match text.parse::<usize>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(format!("`{text}` must be a positive integer")),
     }
 }

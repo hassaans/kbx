@@ -13,9 +13,9 @@ use kbx_core::{
     Search as SearchBackend, excluded_notes, index_state, index_vault, store_type_proposals,
 };
 use kbx_gen::{
-    Budget, Evaluation, QmdSearch, Run, Scope, Search, SearchCache, TypeSuggestOptions,
-    estimate_tokens, evaluate, forget_sections, generators, place_sections, store, suggest,
-    suggest_types, vault_state,
+    BUILTIN_MAX_SEARCHES, Budget, Evaluation, MAX_SEARCHES, QmdSearch, Run, Scope, Search,
+    SearchCache, TypeSuggestOptions, estimate_tokens, evaluate, forget_sections,
+    generators_with_options, place_sections, store, suggest, suggest_types, vault_state,
 };
 use kbx_judge::{
     Availability, Judge as Backend, JudgeContext, JudgeId, Plan, Tally, backend, backends,
@@ -61,6 +61,8 @@ pub struct Options {
     pub batch: Option<usize>,
     pub budget_usd: Option<f64>,
     pub embed: Embed,
+    pub embed_minutes: Option<f64>,
+    pub knn_limit: Option<usize>,
     pub dry_run: bool,
     pub eval: bool,
     pub types: bool,
@@ -107,8 +109,12 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         return run_types(&project, &graph, &ontology, &exclusions, &options, empty);
     }
 
-    let wants_knn = |names: &Vec<String>| names.iter().any(|name| name == "qmd_knn");
-    let searching = options.generators.as_ref().is_none_or(wants_knn);
+    let wants_search = |names: &Vec<String>| {
+        names
+            .iter()
+            .any(|name| name == "qmd_knn" || name == "contradiction_pair")
+    };
+    let searching = options.generators.as_ref().is_none_or(wants_search);
     let idle = match searching {
         true => nothing_to_search(&project, &graph, &exclusions)?,
         false => None,
@@ -117,12 +123,18 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         println!("skipped the search: {reason}");
     }
     let embed = options.embed;
-    let backend = match (idle, project.config.backend()) {
+    let search_backend = project.config.backend();
+    let backend = match (idle, search_backend) {
         (None, SearchBackend::Qmd) => {
             Some(qmd_backend(&project, &graph, searching, read_only, embed)?)
         }
         (None, SearchBackend::Builtin) => Some(builtin::backend(
-            &project, &graph, searching, read_only, embed,
+            &project,
+            &graph,
+            searching,
+            read_only,
+            embed,
+            options.embed_minutes,
         )?),
         (Some(_), SearchBackend::Builtin) if !read_only => {
             builtin::forget(&project, &graph)?;
@@ -132,7 +144,24 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     };
     let (search, coverage) = backend.unzip();
     let coverage = coverage.flatten();
-    let chosen = generators(options.generators.as_deref(), search)?;
+    let (knn_limit, knn_rotate) = match search_backend {
+        SearchBackend::Builtin => (
+            options
+                .knn_limit
+                .or(project.config.generators.knn_limit)
+                .unwrap_or(BUILTIN_MAX_SEARCHES),
+            true,
+        ),
+        SearchBackend::Qmd => (
+            options
+                .knn_limit
+                .or(project.config.generators.knn_limit)
+                .unwrap_or(MAX_SEARCHES),
+            false,
+        ),
+    };
+    let chosen =
+        generators_with_options(options.generators.as_deref(), search, knn_limit, knn_rotate)?;
     let scope = Scope {
         vault: &project.vault,
         ontology: &ontology,
@@ -711,11 +740,16 @@ fn run_types(
     }
     let idle = nothing_to_search(project, graph, exclusions)?;
     let search: Option<Box<dyn Search>> = match (idle, project.config.backend()) {
-        (None, SearchBackend::Builtin) => {
-            builtin::backend(project, graph, true, options.dry_run, options.embed)
-                .ok()
-                .map(|(s, _)| s)
-        }
+        (None, SearchBackend::Builtin) => builtin::backend(
+            project,
+            graph,
+            true,
+            options.dry_run,
+            options.embed,
+            options.embed_minutes,
+        )
+        .ok()
+        .map(|(s, _)| s),
         (None, SearchBackend::Qmd) => {
             qmd_backend(project, graph, true, options.dry_run, options.embed)
                 .ok()

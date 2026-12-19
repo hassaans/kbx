@@ -218,6 +218,24 @@ pub fn why_proposed(candidate: &Proposal) -> Vec<String> {
                 let terms = strings(evidence, "terms");
                 why.extend(terms.iter().map(|term| format!("{name}:'{term}'")));
             }
+            "contradiction_pair" => {
+                let cls = evidence
+                    .get("same_class")
+                    .and_then(Value::as_str)
+                    .unwrap_or("same_class");
+                let mentions = strings(evidence, "shared_mentions");
+                let shared = if !mentions.is_empty() {
+                    mentions.join(",")
+                } else {
+                    strings(evidence, "shared_terms").join(",")
+                };
+                if shared.is_empty() {
+                    let score = evidence.get("score").and_then(Value::as_f64);
+                    why.push(format!("{name}:{cls}:{:.2}", score.unwrap_or(0.0)));
+                } else {
+                    why.push(format!("{name}:{cls}({shared})"));
+                }
+            }
             _ => {
                 let score = evidence.get("score").and_then(Value::as_f64);
                 why.push(format!("{name}:{:.2}", score.unwrap_or(0.0)));
