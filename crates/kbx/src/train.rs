@@ -151,7 +151,7 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     println!("enable in .kbx/kbx.toml:");
     println!("  [judge]");
     println!(
-        "  order = [\"classifier\", \"claude-cli\", \"codex-cli\", \"ollama\", \"llama-server\"]"
+        "  order = [\"classifier\", \"agy-cli\", \"claude-cli\", \"codex-cli\", \"ollama\", \"llama-server\"]"
     );
     println!("  [judge.classifier]");
     println!("  model = \"{}\"", display_dest.display());

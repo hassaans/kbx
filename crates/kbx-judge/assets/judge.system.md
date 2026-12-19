@@ -59,9 +59,12 @@ would clearly want the other, but no stronger relation fits.
 
 - Judge only the pair given. Do not reason from other pairs in the batch.
 - Prefer `none` over a weak `see_also`.
+- Near-identical duplicate copies of the same note with no conflicting claims
+  and no clear newer successor are `none`, not `see_also`.
 - Do not infer a relation from shared vocabulary alone. Two notes using the same
   words may have nothing to do with each other.
-- `why_proposed` explains why the pair was proposed. It is a hint, not evidence.
+- `why_proposed` explains why the pair was proposed. It is a hint, not evidence;
+  never accept a weak pair or flip `direction` just because of a generator name.
 - Direction: always set `direction` to `src_to_dst` if `src` is the subject of
   `rel` (`src -rel-> dst`) or `dst_to_src` if `dst` is the subject (`dst -rel-> src`).
   For relations marked `direction: from_model` (such as `part_of`), the tool uses

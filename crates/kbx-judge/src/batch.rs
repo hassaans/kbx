@@ -172,12 +172,16 @@ fn locate(g: &Graph, id: &str) -> rusqlite::Result<Option<Located>> {
 }
 
 /// Whether the most specific override covering `path` names another backend.
-fn pinned_away(path: &str, overrides: &BTreeMap<String, String>, judge: JudgeId) -> bool {
+pub(crate) fn pinned_away(
+    path: &str,
+    overrides: &BTreeMap<String, String>,
+    judge: JudgeId,
+) -> bool {
     pin(path, overrides).is_some_and(|backend| backend != judge.as_str())
 }
 
 /// What the most specific override covering `path` names.
-fn pin<'a>(path: &str, overrides: &'a BTreeMap<String, String>) -> Option<&'a str> {
+pub(crate) fn pin<'a>(path: &str, overrides: &'a BTreeMap<String, String>) -> Option<&'a str> {
     let path = path.replace('\\', "/");
     let covers = |folder: &str| {
         let folder = folder.trim_end_matches('/');

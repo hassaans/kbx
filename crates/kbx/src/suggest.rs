@@ -40,6 +40,9 @@ const SEARCH_CACHE: &str = "search-cache.sqlite";
 pub enum Judge {
     /// The first backend in `judge.order` that is ready.
     Auto,
+    /// The Antigravity CLI (`agy`).
+    #[value(alias = "agy")]
+    AgyCli,
     /// The Claude Code CLI.
     ClaudeCli,
     /// The Codex CLI.
@@ -493,6 +496,7 @@ fn eligible(
     let named = match choice {
         Judge::None => return (Vec::new(), Vec::new(), None),
         Judge::Auto => None,
+        Judge::AgyCli => Some(JudgeId::AgyCli),
         Judge::ClaudeCli => Some(JudgeId::ClaudeCli),
         Judge::CodexCli => Some(JudgeId::CodexCli),
         Judge::Ollama => Some(JudgeId::Ollama),
@@ -808,26 +812,68 @@ fn run_types(
     )?;
 
     if !options.dry_run && options.judge != Judge::None && !proposals.is_empty() {
-        let (candidates, _, named) = eligible(options.judge, &project.config.judge, project);
+        let (candidates, pinned, named) = eligible(options.judge, &project.config.judge, project);
+        let overrides = &project.config.judge.overrides;
         let rt = runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let selection = rt.block_on(first_ready(candidates, None));
+        let chosen_id = selection.chosen.as_ref().map(|j| j.id());
         if let Some(chosen) = selection.chosen {
-            let confirmed = rt.block_on(confirm_type_proposals(
+            let report = rt.block_on(confirm_type_proposals(
                 chosen.as_ref(),
                 graph,
                 &project.vault,
+                exclusions,
+                overrides,
                 ontology,
                 &mut proposals,
+                false,
             ))?;
-            println!(
-                "confirmed {confirmed} type proposals with {} ({})",
-                chosen.id(),
-                chosen.model()
-            );
+            if report.pinned > 0 {
+                eprintln!(
+                    "note: {} type proposals kept from {} by judge.overrides",
+                    report.pinned,
+                    chosen.id()
+                );
+            }
+            if report.confirmed > 0 || report.pinned == 0 {
+                println!(
+                    "confirmed {} type proposals with {} ({})",
+                    report.confirmed,
+                    chosen.id(),
+                    chosen.model()
+                );
+            }
         } else if named.is_some() {
             return Err("the requested judge backend is not ready".into());
+        }
+
+        for pinned_judge in pinned {
+            if Some(pinned_judge.id()) == chosen_id {
+                continue;
+            }
+            if rt.block_on(pinned_judge.available()) != Availability::Ready {
+                continue;
+            }
+            let report = rt.block_on(confirm_type_proposals(
+                pinned_judge.as_ref(),
+                graph,
+                &project.vault,
+                exclusions,
+                overrides,
+                ontology,
+                &mut proposals,
+                true,
+            ))?;
+            if report.confirmed > 0 {
+                println!(
+                    "confirmed {} type proposals with {} ({})",
+                    report.confirmed,
+                    pinned_judge.id(),
+                    pinned_judge.model()
+                );
+            }
         }
     }
 

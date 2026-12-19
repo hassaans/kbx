@@ -18,6 +18,9 @@ const QUERY_CHARS: usize = 1000;
 const W_NEIGHBOR: f64 = 0.45;
 const W_VECTOR: f64 = 0.40;
 const W_FOLDER: f64 = 0.25;
+/// Mild Bayesian shrinkage denominator so single-signal folder-only notes
+/// (`active_weight = 0.25`) cannot outrank multi-signal `nbr+fld+vec` hubs.
+const PRIOR_WEIGHT: f64 = 0.15;
 
 /// Options controlling deterministic node type proposal generation.
 #[derive(Debug, Clone)]
@@ -324,7 +327,8 @@ pub fn suggest_types(
             let nv = neighbor_votes.get(cls).copied().unwrap_or(0.0);
             let vv = vector_votes.get(cls).copied().unwrap_or(0.0);
             let fv = folder_votes.get(cls).copied().unwrap_or(0.0);
-            let score = (W_NEIGHBOR * nv + W_VECTOR * vv + W_FOLDER * fv) / active_weight;
+            let score =
+                (W_NEIGHBOR * nv + W_VECTOR * vv + W_FOLDER * fv) / (active_weight + PRIOR_WEIGHT);
             if score < options.min_score {
                 continue;
             }

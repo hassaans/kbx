@@ -169,6 +169,7 @@ fn pick_backend(project: &Project, choice: Judge) -> Result<Box<dyn Backend>, Bo
             return Err("`--propose` requires a judge backend; drop `--judge none`".into());
         }
         Judge::Auto => None,
+        Judge::AgyCli => Some(JudgeId::AgyCli),
         Judge::ClaudeCli => Some(JudgeId::ClaudeCli),
         Judge::CodexCli => Some(JudgeId::CodexCli),
         Judge::Ollama => Some(JudgeId::Ollama),

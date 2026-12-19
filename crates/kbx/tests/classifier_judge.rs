@@ -182,7 +182,7 @@ fn classifier_routes_confident_pairs_locally_and_uncertain_pairs_to_next_backend
     let cfg_path = vault.root().join(".kbx/kbx.toml");
     let base_cfg = fs::read_to_string(&cfg_path).unwrap();
     let updated_cfg = base_cfg.replace(
-        "order = [\"claude-cli\", \"codex-cli\", \"ollama\", \"llama-server\"]",
+        "order = [\"agy-cli\", \"claude-cli\", \"codex-cli\", \"ollama\", \"llama-server\"]",
         "order = [\"classifier\", \"ollama\"]",
     );
     assert_ne!(

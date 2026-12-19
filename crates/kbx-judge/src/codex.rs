@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::env;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -18,6 +19,38 @@ use crate::{
 
 const PROGRAM: &str = "codex";
 const ID: JudgeId = JudgeId::CodexCli;
+
+/// Bundled macOS ChatGPT desktop location, checked only when `PATH` looks like
+/// a real user shell (contains `/usr/bin`) so hermetic tests with an isolated
+/// `PATH` stay untouched.
+#[cfg(target_os = "macos")]
+const MACOS_APP_CODEX: &str = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex";
+
+fn find_codex() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("KBX_CODEX_BIN")
+        && !explicit.trim().is_empty()
+    {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(found) = find_on_path(PROGRAM) {
+        return Some(found);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path_var = env::var_os("PATH").unwrap_or_default();
+        let has_system_bin = env::split_paths(&path_var).any(|p| p == Path::new("/usr/bin"));
+        if has_system_bin {
+            let bundled = Path::new(MACOS_APP_CODEX);
+            if bundled.is_file() {
+                return Some(bundled.to_path_buf());
+            }
+        }
+    }
+    None
+}
 
 /// The model when neither `KBX_CODEX_MODEL` nor `kbx.toml` names one. The
 /// spec's `gpt-6-luna-fast` is refused under a ChatGPT login.
@@ -145,7 +178,7 @@ impl Judge for CodexCli {
     }
 
     async fn available(&self) -> Availability {
-        let Some(program) = find_on_path(PROGRAM) else {
+        let Some(program) = find_codex() else {
             return Availability::NotInstalled;
         };
         let Ok(workspace) = Workspace::new("", PROBE_SCHEMA) else {
@@ -169,7 +202,7 @@ impl Judge for CodexCli {
         batch: &[CandidateView],
         ctx: &JudgeContext,
     ) -> Result<Vec<Verdict>, JudgeError> {
-        let program = find_on_path(PROGRAM)
+        let program = find_codex()
             .ok_or_else(|| JudgeError::Failed(ID, format!("{PROGRAM} is not on PATH")))?;
         let workspace = Workspace::new(&ctx.system, &ctx.schema)
             .map_err(|error| JudgeError::Failed(ID, error.to_string()))?;
@@ -202,7 +235,7 @@ impl Judge for CodexCli {
         user: &str,
         schema: &str,
     ) -> Result<Value, JudgeError> {
-        let program = find_on_path(PROGRAM)
+        let program = find_codex()
             .ok_or_else(|| JudgeError::Failed(ID, format!("{PROGRAM} is not on PATH")))?;
         let workspace = Workspace::new(system, schema)
             .map_err(|error| JudgeError::Failed(ID, error.to_string()))?;

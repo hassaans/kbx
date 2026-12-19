@@ -44,8 +44,9 @@ pub const DOC: &str = "docs/judge-bakeoff.md";
 const BEGIN: &str = "<!-- bakeoff:begin -->";
 const END: &str = "<!-- bakeoff:end -->";
 
-/// The §14 line-up, and the bigger Claude to compare its default with.
-const LINE_UP: [&str; 5] = [
+/// The default bake-off line-up: AGY Helium first, then Claude, Codex and Ollama.
+const LINE_UP: [&str; 6] = [
+    "agy-cli",
     "claude-cli",
     "claude-cli:sonnet",
     "codex-cli",

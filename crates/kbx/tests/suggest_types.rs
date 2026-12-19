@@ -323,3 +323,133 @@ fn suggest_types_supports_optional_batched_judge_confirmation() {
             .contains("operational steps")
     );
 }
+
+#[test]
+fn suggest_types_honors_judge_overrides_and_omits_deterministic_proposal_from_prompt() {
+    let vault = typed_vault();
+    let cfg_path = vault.root().join(".kbx/kbx.toml");
+    let cfg = fs::read_to_string(&cfg_path).unwrap().replace(
+        "[judge.overrides]",
+        "[judge.overrides]\n\"decisions\" = \"none\"",
+    );
+    fs::write(&cfg_path, cfg).unwrap();
+
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let addr = format!("http://{}", server.server_addr());
+    let seen_body: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let seen_bg = Arc::clone(&seen_body);
+
+    let handle = thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok(mut req) = server.recv() else { break };
+            if req.url() == "/api/tags" {
+                let body = json!({"models": [{"name": "qwen3:8b"}]}).to_string();
+                let _ = req.respond(Response::from_string(body));
+            } else if req.url() == "/api/chat" {
+                let mut body_text = String::new();
+                let _ = req.as_reader().read_to_string(&mut body_text);
+                *seen_bg.lock().unwrap() = body_text;
+                let reply = json!({
+                    "classifications": [
+                        {
+                            "note_id": "untyped-restart",
+                            "class": "Procedure",
+                            "confidence": 0.95,
+                            "rationale": "Operational restart steps."
+                        }
+                    ]
+                })
+                .to_string();
+                let body = json!({
+                    "model": "qwen3:8b",
+                    "message": {"role": "assistant", "content": reply},
+                    "done": true,
+                    "done_reason": "stop"
+                })
+                .to_string();
+                let _ = req.respond(Response::from_string(body));
+            }
+        }
+    });
+
+    let out = vault.kbx_with(
+        &["suggest", "--types", "--judge", "ollama", "--embed", "skip"],
+        &[("OLLAMA_HOST", &addr), ("KBX_OLLAMA_MODEL", "qwen3:8b")],
+    );
+    handle.join().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("1 type proposals kept from ollama by judge.overrides"),
+        "{err}"
+    );
+
+    let sent = seen_body.lock().unwrap().clone();
+    assert!(
+        !sent.contains("untyped-adr2") && !sent.contains("Adopt WAL Mode"),
+        "note pinned to none must never be sent to judge: {sent}"
+    );
+    assert!(
+        !sent.contains("deterministic_proposal") && !sent.contains("deterministic_score"),
+        "deterministic_proposal must be omitted to prevent anchoring bias: {sent}"
+    );
+    assert!(sent.contains("untyped-restart"), "{sent}");
+
+    // The pinned note still retains its deterministic proposal locally without judge fields.
+    let json_out = vault.ok(&["review", "--types", "--json"]);
+    let items: Vec<Value> = serde_json::from_str(&json_out).unwrap();
+    let adr2 = items
+        .iter()
+        .find(|i| i["note_id"] == "untyped-adr2")
+        .expect("untyped-adr2 should still have deterministic proposal");
+    assert_eq!(adr2["proposed_class"], "Decision");
+    assert!(adr2["evidence"].get("judge_class").is_none());
+}
+
+#[test]
+fn suggest_types_ranks_multi_signal_notes_above_folder_only_notes() {
+    let vault = Fixture::bare(FakePath::empty());
+    // Folder with 2 typed Reference notes and 1 untyped note with ZERO links/vectors (folder-only).
+    vault.write(
+        "refs/r1.md",
+        "---\nid: ref-1\ntype: Reference\ntitle: Ref One\n---\nStatic spec one.\n",
+    );
+    vault.write(
+        "refs/r2.md",
+        "---\nid: ref-2\ntype: Reference\ntitle: Ref Two\n---\nStatic spec two.\n",
+    );
+    vault.write("refs/r3.md", "---\nid: folder-only\ntitle: Misc\n---\n\n");
+
+    // Folder with 2 typed Procedure notes + 1 untyped note with BOTH folder AND ontology-domain edge!
+    vault.write(
+        "procs/p1.md",
+        "---\nid: proc-1\ntype: Procedure\ntitle: Deploy\n---\nDeploy steps.\n",
+    );
+    vault.write(
+        "procs/p2.md",
+        "---\nid: proc-2\ntype: Procedure\ntitle: Rollback\n---\nRollback steps.\n",
+    );
+    vault.write(
+        "concepts/c1.md",
+        "---\nid: con-1\ntype: Concept\ntitle: Canary\n---\nCanary concept.\n",
+    );
+    vault.write(
+        "procs/p3.md",
+        "---\nid: multi-signal\ntitle: Restart\ndepends_on:\n  - \"[[con-1]]\"\n---\nDeploy and rollback restart steps.\n",
+    );
+
+    vault.ok(&["init"]);
+    vault.ok(&["index"]);
+
+    let out = vault.ok(&[
+        "suggest", "--types", "--judge", "none", "--embed", "skip", "--budget", "1",
+    ]);
+    assert!(out.contains("proposed types for 1 notes"), "{out}");
+    let json_out = vault.ok(&["review", "--types", "--json"]);
+    let items: Vec<Value> = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0]["note_id"], "multi-signal",
+        "multi-signal hub must outrank single-signal folder-only note: {json_out}"
+    );
+}

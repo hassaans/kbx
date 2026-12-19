@@ -113,6 +113,8 @@ pub(crate) fn means_logged_out(message: &str) -> bool {
     let message = message.to_lowercase();
     [
         "not logged in",
+        "not signed in",
+        "authentication required",
         "authentication_failed",
         "unauthorized",
         "invalid api key",

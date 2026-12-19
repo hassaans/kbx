@@ -36,6 +36,10 @@ const CODEX_PROBE_OK: &str = r#"{"type":"thread.started","thread_id":"t"}
 {"type":"turn.completed","usage":{"input_tokens":20593,"cached_input_tokens":0,"output_tokens":66}}"#;
 const CODEX_401: &str = r#"{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: Missing bearer or basic authentication in header"}}"#;
 
+const AGY_PROBE_OK: &str = r#"{"event":"init","conversation_id":"c1","init":{"model":"gemini-helium-medium"}}
+{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"{\"ok\":true}\n","structured_output":{"ok":true},"usage":{"input_tokens":13509,"output_tokens":141,"thinking_tokens":126,"cache_read_tokens":0,"total_tokens":13650}}}"#;
+const AGY_AUTH_ERR: &str = r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"authentication required: please run agy login","usage":{"input_tokens":0,"output_tokens":0,"cache_read_tokens":0}}}"#;
+
 /// Puts a `claude` on the path that answers from files beside it. The fake
 /// `PATH` has nothing else on it, hence `/bin/cat`.
 fn fake_claude(path: &FakePath) {
@@ -83,6 +87,71 @@ echo "$step" >> "$d/codex.log"
 /bin/cat "$d/codex-$step.out"
 exit "$(/bin/cat "$d/codex-$step.code")""#,
     );
+}
+
+/// Puts an `agy` on the path that answers from files beside it.
+fn fake_agy(path: &FakePath) {
+    path.tool(
+        "agy",
+        r#"d="${0%/*}"
+if [ "$1" = login ]; then
+  /bin/cat "$d/agy-login.out"
+  exit "$(/bin/cat "$d/agy-login.code")"
+fi
+/bin/cat > "$d/agy.in"
+case "$(/bin/cat "$d/agy.in")" in
+  *'"content":"reply with ok"'*) step=probe ;;
+  *) step=batch
+     /bin/mv "$d/agy.in" "$d/agy.stdin"
+     printf '%s\n' "$@" > "$d/agy.args"
+     pwd > "$d/agy.cwd"
+     /bin/ls -A > "$d/agy.listing" ;;
+esac
+echo "$step" >> "$d/agy.log"
+/bin/cat "$d/agy-$step.out"
+exit "$(/bin/cat "$d/agy-$step.code")""#,
+    );
+}
+
+fn logged_in_agy(path: &FakePath) {
+    fake_agy(path);
+    answer(
+        path,
+        "agy-login",
+        0,
+        "Signed in as user@example.com (Google OAuth).\n",
+    );
+    answer(path, "agy-probe", 0, AGY_PROBE_OK);
+    answer(path, "agy-batch", 1, "");
+}
+
+fn logged_out_agy(path: &FakePath) {
+    fake_agy(path);
+    answer(path, "agy-login", 1, "Not signed in.\n");
+    answer(path, "agy-probe", 1, AGY_AUTH_ERR);
+    answer(path, "agy-batch", 1, AGY_AUTH_ERR);
+}
+
+fn agy_events(verdicts: &[Value], cached: i64) -> String {
+    let payload = json!({ "verdicts": verdicts });
+    let response = payload.to_string();
+    let result = json!({
+        "event": "result",
+        "result": {
+            "conversation_id": "c-batch",
+            "status": "SUCCESS",
+            "response": response,
+            "structured_output": payload,
+            "usage": {
+                "input_tokens": 12000,
+                "output_tokens": 400,
+                "thinking_tokens": 250,
+                "cache_read_tokens": cached,
+                "total_tokens": 12400
+            }
+        }
+    });
+    format!("{{\"event\":\"init\",\"conversation_id\":\"c-batch\"}}\n{result}\n")
 }
 
 /// Sets what a fake prints and exits with at `step`.
@@ -260,8 +329,8 @@ mod doctor {
         let config = vault.root().join(".kbx/kbx.toml");
         let text = fs::read_to_string(&config).unwrap();
         let swapped = text.replace(
-            r#"order = ["claude-cli", "codex-cli","#,
-            r#"order = ["codex-cli", "claude-cli","#,
+            r#"order = ["agy-cli", "claude-cli", "codex-cli","#,
+            r#"order = ["codex-cli", "agy-cli", "claude-cli","#,
         );
         assert_ne!(text, swapped);
         fs::write(config, swapped).unwrap();
@@ -1060,7 +1129,7 @@ mod local {
         let text = fs::read_to_string(&config).unwrap();
         let cut = r#"order = ["codex-cli"]"#;
         let text = text.replace(
-            r#"order = ["claude-cli", "codex-cli", "ollama", "llama-server"]"#,
+            r#"order = ["agy-cli", "claude-cli", "codex-cli", "ollama", "llama-server"]"#,
             cut,
         );
         assert!(text.contains(cut));
@@ -1750,4 +1819,182 @@ fn a_labelled_pair_with_an_excluded_note_never_reaches_the_judge() {
         "{output:?}"
     );
     assert!(!seen_by_judge(&vault.path).contains(SECRET), "{output:?}");
+}
+
+mod agy {
+    use super::*;
+
+    #[test]
+    fn doctor_prefers_agy_cli_by_default_and_reports_not_logged_in_without_probing() {
+        let vault = indexed();
+        logged_in_agy(&vault.path);
+        logged_in_claude(&vault.path);
+        logged_in_codex(&vault.path);
+        let text = stdout(&vault.kbx(&["doctor"]));
+        assert_eq!(status_of(&text, "agy-cli"), ["ok", "Ready"], "{text}");
+        assert_eq!(status_of(&text, "claude-cli"), ["ok", "Ready"], "{text}");
+        let chosen = status_of(&text, "judge");
+        assert_eq!(chosen[..2], ["ok", "agy-cli"], "{text}");
+
+        let logged_out = indexed();
+        logged_out_agy(&logged_out.path);
+        let output = logged_out.kbx(&["doctor"]);
+        let text = stdout(&output);
+        assert_eq!(
+            status_of(&text, "agy-cli"),
+            ["warn", "NotLoggedIn"],
+            "{text}"
+        );
+        assert!(calls(&logged_out.path, "agy").is_empty());
+        assert!(output.status.success());
+    }
+
+    #[test]
+    fn suggest_auto_uses_agy_cli_with_helium_default_and_caches_verdicts() {
+        let vault = indexed();
+        logged_in_agy(&vault.path);
+        logged_in_claude(&vault.path);
+        let verdicts = answers(&vault);
+        answer(&vault.path, "agy-batch", 0, &agy_events(&verdicts, 4096));
+
+        let output = suggest(&vault, "auto");
+        assert!(output.status.success(), "{}", stderr(&output));
+        let out = stdout(&output);
+        assert!(
+            out.contains("judged by agy-cli (gemini-helium-medium)"),
+            "{out}"
+        );
+
+        let (count, cost, cached, backend, model): (i64, Option<f64>, i64, String, String) =
+            database(&vault)
+                .query_row(
+                    "SELECT COUNT(*), SUM(cost_usd), SUM(cached_tokens), MIN(backend), MIN(model) FROM verdicts",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .unwrap();
+        assert_eq!(count as usize, verdicts.len());
+        assert_eq!(cost, None);
+        assert_eq!(cached, 4096);
+        assert_eq!(backend, "agy-cli");
+        assert_eq!(model, "gemini-helium-medium");
+
+        // Second run must be served entirely from cache without another agy batch call.
+        let before = calls(&vault.path, "agy").len();
+        let again = suggest(&vault, "auto");
+        assert!(again.status.success(), "{}", stderr(&again));
+        assert!(
+            stdout(&again).contains("already judged"),
+            "{}",
+            stdout(&again)
+        );
+        assert_eq!(calls(&vault.path, "agy").len(), before);
+    }
+
+    #[test]
+    fn agy_is_invoked_over_stream_json_stdin_in_empty_cwd_with_no_notes_on_argv() {
+        let vault = indexed();
+        logged_in_agy(&vault.path);
+        let verdicts = answers(&vault);
+        answer(&vault.path, "agy-batch", 0, &agy_events(&verdicts, 0));
+        let output = suggest(&vault, "agy-cli");
+        assert!(output.status.success(), "{}", stderr(&output));
+
+        let read = |name: &str| fs::read_to_string(vault.path.dir().join(name)).unwrap();
+        let args = read("agy.args");
+        let args_vec: Vec<_> = args.lines().collect();
+        let after = |flag: &str| args_vec[args_vec.iter().position(|a| *a == flag).unwrap() + 1];
+        assert_eq!(after("--input-format"), "stream-json");
+        assert_eq!(after("--output-format"), "stream-json");
+        assert!(args_vec.contains(&"--disable-slash-commands"));
+        assert_eq!(after("--model"), "gemini-helium-medium");
+        assert!(after("--json-schema").ends_with("schema.json"));
+        assert!(read("agy.cwd").trim().ends_with("empty"));
+        assert!(read("agy.listing").trim().is_empty());
+
+        let cid0 = verdicts[0]["cid"].as_str().unwrap();
+        assert!(
+            !args.contains(cid0),
+            "note/candidate data must never be on argv"
+        );
+        let stdin_raw = read("agy.stdin");
+        let event: Value = serde_json::from_str(stdin_raw.trim()).unwrap();
+        assert_eq!(event["event"], "user");
+        let content = event["message"]["content"].as_str().unwrap();
+        assert!(content.starts_with(PROMPT), "prefix must be byte-identical");
+        assert!(content.contains(cid0));
+    }
+
+    #[test]
+    fn agy_alias_env_override_and_optional_rates_work() {
+        let vault = indexed();
+        logged_in_agy(&vault.path);
+        let cfg_path = vault.root().join(".kbx/kbx.toml");
+        let cfg = fs::read_to_string(&cfg_path).unwrap().replace(
+            r#"agy    = { model = "gemini-helium-medium" }"#,
+            r#"agy    = { model = "gemini-helium-medium", rates = { input = 1.0, cached_input = 0.25, output = 5.0 } }"#,
+        );
+        fs::write(&cfg_path, cfg).unwrap();
+
+        let verdicts = answers(&vault);
+        answer(&vault.path, "agy-batch", 0, &agy_events(&verdicts, 4000));
+
+        let mut args = vec!["suggest", "--judge", "agy"];
+        args.extend(NARROW);
+        let output = vault.kbx_with(&args, &[("KBX_AGY_MODEL", "gemini-4-hydrogen-medium")]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(
+            stdout(&output).contains("judged by agy-cli (gemini-4-hydrogen-medium)"),
+            "{}",
+            stdout(&output)
+        );
+
+        let (cost, model): (Option<f64>, String) = database(&vault)
+            .query_row(
+                "SELECT SUM(cost_usd), MIN(model) FROM verdicts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        // 8,000 fresh * 1.0 + 4,000 cached * 0.25 + 400 output * 5.0 = 11,000 / 1M = $0.011.
+        assert!((cost.unwrap() - 0.011).abs() < 1e-9, "{cost:?}");
+        assert_eq!(model, "gemini-4-hydrogen-medium");
+    }
+
+    #[test]
+    fn ontology_propose_uses_agy_cli_complete_json() {
+        let vault = indexed();
+        logged_in_agy(&vault.path);
+        let patch = json!({
+            "classes": [
+                {"name": "Concept", "description": "Refined concept description.", "extends": null}
+            ],
+            "relations": []
+        });
+        let propose_reply = json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "c-propose",
+                "status": "SUCCESS",
+                "response": patch.to_string(),
+                "structured_output": patch,
+                "usage": {"input_tokens": 2000, "output_tokens": 120, "cache_read_tokens": 0}
+            }
+        });
+        answer(&vault.path, "agy-batch", 0, &format!("{propose_reply}\n"));
+
+        let out_path = vault.root().join(".kbx/proposed-agy.yaml");
+        let output = vault.kbx(&[
+            "ontology",
+            "infer",
+            "--propose",
+            "--judge",
+            "agy-cli",
+            "--output",
+            out_path.to_str().unwrap(),
+        ]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let yaml = fs::read_to_string(&out_path).unwrap();
+        assert!(yaml.contains("Refined concept description."), "{yaml}");
+    }
 }

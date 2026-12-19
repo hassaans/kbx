@@ -9,9 +9,9 @@ use tracing::warn;
 use crate::ledger::Ledger;
 use crate::verdict::{judged_views, promote, store, store_error};
 use crate::{
-    Availability, CandidateView, ClassifierJudge, ClaudeCli, CodexCli, Decision, Judge,
-    JudgeContext, JudgeError, JudgeId, LlamaServer, Ollama, ProbeCache, Verdict, claude, codex,
-    llama_server, ollama,
+    AgyCli, Availability, CandidateView, ClassifierJudge, ClaudeCli, CodexCli, Decision, Judge,
+    JudgeContext, JudgeError, JudgeId, LlamaServer, Ollama, ProbeCache, Verdict, agy, claude,
+    codex, llama_server, ollama,
 };
 
 /// How [`judge_all`] goes about it.
@@ -93,6 +93,10 @@ fn build(
         None => model(variable, backend, default),
     };
     match id {
+        JudgeId::AgyCli => {
+            let model = model("KBX_AGY_MODEL", &config.agy, agy::DEFAULT_MODEL);
+            Box::new(AgyCli::new(model, config.agy.rates, cache))
+        }
         JudgeId::ClaudeCli => {
             let model = model("KBX_CLAUDE_MODEL", &config.claude, claude::DEFAULT_MODEL);
             let rates = config.claude.rates.unwrap_or(claude::DEFAULT_RATES);

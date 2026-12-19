@@ -187,6 +187,9 @@ pub struct JudgeConfig {
     /// Pairs per call, unless `--batch` says otherwise.
     #[serde(default = "default_judge_batch")]
     pub batch: usize,
+    /// The `agy-cli` backend.
+    #[serde(default)]
+    pub agy: JudgeBackend,
     /// The `claude-cli` backend.
     #[serde(default)]
     pub claude: JudgeBackend,
@@ -214,6 +217,7 @@ impl Default for JudgeConfig {
         JudgeConfig {
             order: default_judge_order(),
             batch: default_judge_batch(),
+            agy: JudgeBackend::default(),
             claude: JudgeBackend::default(),
             codex: JudgeBackend::default(),
             ollama: JudgeBackend::default(),
@@ -288,9 +292,15 @@ fn default_judge_batch() -> usize {
 }
 
 fn default_judge_order() -> Vec<String> {
-    ["claude-cli", "codex-cli", "ollama", "llama-server"]
-        .map(String::from)
-        .to_vec()
+    [
+        "agy-cli",
+        "claude-cli",
+        "codex-cli",
+        "ollama",
+        "llama-server",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 /// The `qmd` key of `kbx.toml`.
@@ -715,10 +725,11 @@ qmd = {{ bin = "qmd", collections = {collections}, roots = {roots} }}
 default_type = {default_type}  # the class of a note with no `type` key
 {scope_table}
 [judge]
-order = ["claude-cli", "codex-cli", "ollama", "llama-server"]
+order = ["agy-cli", "claude-cli", "codex-cli", "ollama", "llama-server"]
 batch = 20
-# Budgets price Codex's tokens at `rates`, in USD per million tokens. To set them:
+# Budgets price AGY's or Codex's tokens at `rates`, in USD per million tokens. To set them:
 # codex = {{ model = "gpt-6-luna", rates = {{ input = 0.10, cached_input = 0.01, output = 0.50 }} }}
+agy    = {{ model = "gemini-helium-medium" }}
 claude = {{ model = "haiku" }}
 codex  = {{ model = "gpt-6-luna" }}
 ollama = {{ model = "qwen3:14b", host = "http://127.0.0.1:11434" }}
