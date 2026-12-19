@@ -171,13 +171,24 @@ fn locate(g: &Graph, id: &str) -> rusqlite::Result<Option<Located>> {
         .optional()
 }
 
-/// Whether the most specific override covering `path` names another backend.
-fn pinned_away(path: &str, overrides: &BTreeMap<String, String>, judge: JudgeId) -> bool {
-    pin(path, overrides).is_some_and(|backend| backend != judge.as_str())
+/// Whether the most specific override covering `path` names `judge` (accepting
+/// backend aliases such as `"agy"` for `agy-cli`).
+pub(crate) fn pinned_to(path: &str, overrides: &BTreeMap<String, String>, judge: JudgeId) -> bool {
+    pin(path, overrides).is_some_and(|backend| JudgeId::parse(backend) == Some(judge))
+}
+
+/// Whether the most specific override covering `path` names another backend
+/// (or `"none"` / an unknown backend name).
+pub(crate) fn pinned_away(
+    path: &str,
+    overrides: &BTreeMap<String, String>,
+    judge: JudgeId,
+) -> bool {
+    pin(path, overrides).is_some_and(|backend| JudgeId::parse(backend) != Some(judge))
 }
 
 /// What the most specific override covering `path` names.
-fn pin<'a>(path: &str, overrides: &'a BTreeMap<String, String>) -> Option<&'a str> {
+pub(crate) fn pin<'a>(path: &str, overrides: &'a BTreeMap<String, String>) -> Option<&'a str> {
     let path = path.replace('\\', "/");
     let covers = |folder: &str| {
         let folder = folder.trim_end_matches('/');
@@ -307,5 +318,16 @@ mod tests {
         assert!(!pinned_away("a/b/n.md", &pins, JudgeId::ClaudeCli));
         assert!(pinned_away("a/n.md", &pins, JudgeId::ClaudeCli));
         assert!(pinned_away("a/b/n.md", &pins, JudgeId::CodexCli));
+    }
+
+    #[test]
+    fn an_override_alias_matches_its_canonical_backend() {
+        let pins = overrides(&[("private", "agy"), ("off", "none")]);
+        assert!(!pinned_away("private/n.md", &pins, JudgeId::AgyCli));
+        assert!(pinned_to("private/n.md", &pins, JudgeId::AgyCli));
+        assert!(pinned_away("private/n.md", &pins, JudgeId::ClaudeCli));
+        assert!(!pinned_to("private/n.md", &pins, JudgeId::ClaudeCli));
+        assert!(pinned_away("off/n.md", &pins, JudgeId::AgyCli));
+        assert!(!pinned_to("off/n.md", &pins, JudgeId::AgyCli));
     }
 }

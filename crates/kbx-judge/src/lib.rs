@@ -1,11 +1,11 @@
 //! LLM judge backends for kbx.
 //!
 //! A [`Judge`] answers a batch of [`CandidateView`]s with [`Verdict`]s.
-//! [`ClaudeCli`] and [`CodexCli`] shell out to the logged-in cloud CLIs, and
-//! [`Ollama`] and [`LlamaServer`] talk to a local model over HTTP, all with the
-//! system prompt and schema from [`JudgeContext`]. [`views`] builds the batch
-//! items, [`first_ready`] picks a backend, [`route`] shares the pairs out
-//! between it and the backends `[judge.overrides]` pins folders to, and
+//! [`AgyCli`], [`ClaudeCli`] and [`CodexCli`] shell out to the logged-in cloud
+//! CLIs, and [`Ollama`] and [`LlamaServer`] talk to a local model over HTTP,
+//! all with the system prompt and schema from [`JudgeContext`]. [`views`] builds
+//! the batch items, [`first_ready`] picks a backend, [`route`] shares the pairs
+//! out between it and the backends `[judge.overrides]` pins folders to, and
 //! [`judge_all`] runs the batches and stores what comes back in the `verdicts`
 //! table. It works through the trait alone, so any backend gets the verdict
 //! cache, the retry and the budget. This crate never prints.
@@ -14,6 +14,7 @@
 //! nowhere else: not to a file, not to a log, not into an error, and not
 //! through a proxy.
 
+mod agy;
 mod batch;
 mod cache;
 mod classifier;
@@ -36,13 +37,14 @@ use std::fmt;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+pub use agy::AgyCli;
 pub use batch::{CandidateView, NoteView, Views, view_tokens, views, why_proposed};
 pub use cache::{CACHE_FILE, ProbeCache};
 pub use classifier::{
     ClassifierJudge, ClassifierModel, DEFAULT_L2, DEFAULT_MIN_CONFIDENCE, TrainingExample,
     TrainingMetrics, cosine_between, extract_features, load_note_vectors, train_classifier,
 };
-pub use classify::confirm_type_proposals;
+pub use classify::{TypeConfirmReport, confirm_type_proposals};
 pub use claude::ClaudeCli;
 pub use codex::CodexCli;
 pub use llama_server::LlamaServer;
@@ -111,6 +113,8 @@ pub trait Judge: Send + Sync {
 /// A judge backend's name, as used in `--judge`, `kbx.toml` and `verdicts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JudgeId {
+    /// The Antigravity CLI (`agy`).
+    AgyCli,
     /// The Claude Code CLI.
     ClaudeCli,
     /// The Codex CLI.
@@ -125,8 +129,9 @@ pub enum JudgeId {
 }
 
 impl JudgeId {
-    /// Every standard LLM backend, in the §6.1 order.
-    pub const ALL: [JudgeId; 4] = [
+    /// Every standard LLM backend, in the default order.
+    pub const ALL: [JudgeId; 5] = [
+        JudgeId::AgyCli,
         JudgeId::ClaudeCli,
         JudgeId::CodexCli,
         JudgeId::Ollama,
@@ -136,6 +141,7 @@ impl JudgeId {
     /// The name.
     pub fn as_str(self) -> &'static str {
         match self {
+            JudgeId::AgyCli => "agy-cli",
             JudgeId::ClaudeCli => "claude-cli",
             JudgeId::CodexCli => "codex-cli",
             JudgeId::Ollama => "ollama",
@@ -146,6 +152,9 @@ impl JudgeId {
 
     /// The backend called `name`, if this build has it.
     pub fn parse(name: &str) -> Option<JudgeId> {
+        if name == "agy" {
+            return Some(JudgeId::AgyCli);
+        }
         if name == JudgeId::Classifier.as_str() {
             return Some(JudgeId::Classifier);
         }

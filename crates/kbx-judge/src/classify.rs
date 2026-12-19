@@ -2,13 +2,16 @@
 //! --types` when a judge backend is active). Never auto-accepts; proposals
 //! always remain in `type_proposals` for human review.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use kbx_core::{DEFAULT_CLASS, Graph, Ontology, TypeEvidence, excerpt_of, rejected_type_pairs};
+use kbx_core::{
+    DEFAULT_CLASS, Exclusions, Graph, Ontology, TypeEvidence, excerpt_of, rejected_type_pairs,
+};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::batch::{pinned_away, pinned_to};
 use crate::{Judge, JudgeError};
 
 const CLASSIFY_BATCH: usize = 20;
@@ -16,7 +19,19 @@ const CLASSIFY_BATCH: usize = 20;
 const CLASSIFY_SYSTEM: &str = "\
 You classify untyped markdown notes into one of the ontology's classes.\n\
 Only choose classes from the provided ontology class list (or `Note` if none fit).\n\
+Judge each note independently from its title, path, and excerpt.\n\
 Keep rationales concise (one sentence). Output strictly valid JSON matching the schema.";
+
+/// Summary returned by [`confirm_type_proposals`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TypeConfirmReport {
+    /// Proposals confirmed or updated by the judge.
+    pub confirmed: usize,
+    /// Proposals withheld from this judge by `[judge.overrides]`.
+    pub pinned: usize,
+    /// Proposals skipped because the note is excluded.
+    pub excluded: usize,
+}
 
 #[derive(Deserialize)]
 struct ClassifyReply {
@@ -32,17 +47,30 @@ struct ClassifyItem {
 }
 
 /// Runs batched judge confirmation over deterministic type proposals.
-/// Updates `proposed_class`, `score`, `judge_class`, and `judge_rationale` for
-/// valid ontology classes returned by `judge`, skipping rejected pairs.
+///
+/// Honors `exclusions` and `[judge.overrides]`: notes excluded or pinned to a
+/// different backend (including `"none"`) are never sent to `judge`. When
+/// `pinned_only` is `true`, only notes explicitly pinned to `judge` are sent.
+///
+/// Deterministic proposals are intentionally omitted from the prompt so the
+/// judge classifies each note from its actual content without anchoring on
+/// noisy folder priors. Updates `proposed_class`, `score`, `judge_class`, and
+/// `judge_rationale` for valid ontology classes returned by `judge`, skipping
+/// rejected pairs.
+#[allow(clippy::too_many_arguments)]
 pub async fn confirm_type_proposals(
     judge: &dyn Judge,
     g: &Graph,
     vault: &Path,
+    exclusions: &Exclusions,
+    overrides: &BTreeMap<String, String>,
     ontology: &Ontology,
     proposals: &mut [(String, String, f64, TypeEvidence)],
-) -> Result<usize, JudgeError> {
+    pinned_only: bool,
+) -> Result<TypeConfirmReport, JudgeError> {
+    let mut report = TypeConfirmReport::default();
     if proposals.is_empty() {
-        return Ok(0);
+        return Ok(report);
     }
     let rejected: HashSet<(String, String)> = rejected_type_pairs(g, ontology).unwrap_or_default();
 
@@ -94,10 +122,31 @@ pub async fn confirm_type_proposals(
         }
     }
 
-    let mut confirmed = 0usize;
-    for chunk in proposals.chunks_mut(CLASSIFY_BATCH) {
-        let mut items = Vec::with_capacity(chunk.len());
-        for (note_id, proposed, score, evidence) in chunk.iter() {
+    let mut eligible_indices = Vec::new();
+    for (idx, (note_id, _, _, _)) in proposals.iter().enumerate() {
+        let path = meta_by_id
+            .get(note_id)
+            .map(|(p, _)| p.as_str())
+            .unwrap_or("");
+        if exclusions.why(path, false).is_some() {
+            report.excluded += 1;
+            continue;
+        }
+        if pinned_only {
+            if !pinned_to(path, overrides, judge.id()) {
+                continue;
+            }
+        } else if pinned_away(path, overrides, judge.id()) {
+            report.pinned += 1;
+            continue;
+        }
+        eligible_indices.push(idx);
+    }
+
+    for idx_chunk in eligible_indices.chunks(CLASSIFY_BATCH) {
+        let mut items = Vec::with_capacity(idx_chunk.len());
+        for &idx in idx_chunk {
+            let note_id = &proposals[idx].0;
             let (path, title) = meta_by_id
                 .get(note_id)
                 .cloned()
@@ -113,9 +162,6 @@ pub async fn confirm_type_proposals(
                 "note_id": note_id,
                 "title": title,
                 "path": path,
-                "deterministic_proposal": proposed,
-                "deterministic_score": score,
-                "evidence": evidence,
                 "excerpt": excerpt,
             }));
         }
@@ -131,7 +177,8 @@ pub async fn confirm_type_proposals(
             .map(|c| (c.note_id.clone(), c))
             .collect();
 
-        for (note_id, proposed, score, evidence) in chunk.iter_mut() {
+        for &idx in idx_chunk {
+            let (note_id, proposed, score, evidence) = &mut proposals[idx];
             if let Some(item) = by_id.get(note_id)
                 && let Some(canon) = ontology.resolve_class(&item.class)
             {
@@ -142,10 +189,10 @@ pub async fn confirm_type_proposals(
                 {
                     *proposed = canon.to_string();
                     *score = ((item.confidence.clamp(0.0, 1.0) + *score) / 2.0).clamp(0.0, 1.0);
-                    confirmed += 1;
+                    report.confirmed += 1;
                 }
             }
         }
     }
-    Ok(confirmed)
+    Ok(report)
 }
