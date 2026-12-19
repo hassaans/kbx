@@ -173,6 +173,12 @@ fn pick_backend(project: &Project, choice: Judge) -> Result<Box<dyn Backend>, Bo
         Judge::CodexCli => Some(JudgeId::CodexCli),
         Judge::Ollama => Some(JudgeId::Ollama),
         Judge::LlamaServer => Some(JudgeId::LlamaServer),
+        Judge::Classifier => {
+            return Err(
+                "`--propose` requires an LLM backend; `classifier` cannot synthesize ontology YAML"
+                    .into(),
+            );
+        }
     };
     let candidates: Vec<Box<dyn Backend>> = match named {
         Some(id) => vec![backend(id, &project.config.judge, vault)],

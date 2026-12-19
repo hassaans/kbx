@@ -199,6 +199,10 @@ pub struct JudgeConfig {
     /// The `llama-server` backend.
     #[serde(default)]
     pub llama_server: JudgeBackend,
+    /// The optional local `classifier` backend. Absent from `kbx doctor` and
+    /// inactive unless `model` is configured.
+    #[serde(default)]
+    pub classifier: ClassifierConfig,
     /// Folders pinned to one backend, by path from the vault root. Their notes
     /// are never shown to another.
     #[serde(default)]
@@ -214,8 +218,35 @@ impl Default for JudgeConfig {
             codex: JudgeBackend::default(),
             ollama: JudgeBackend::default(),
             llama_server: JudgeBackend::default(),
+            classifier: ClassifierConfig::default(),
             overrides: BTreeMap::new(),
         }
+    }
+}
+
+/// Settings for the optional local `classifier` judge backend under
+/// `[judge.classifier]`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ClassifierConfig {
+    /// Path to a trained JSON classifier model (relative to vault root or
+    /// absolute). When unset, `classifier` is disabled and omitted from
+    /// `kbx doctor`.
+    pub model: Option<String>,
+    /// Minimum probability in `(0, 1]` required for `classifier` to decide a
+    /// pair locally instead of falling through to the next ready backend in
+    /// `[judge].order`. Defaults to the model's stored threshold (`0.85`).
+    #[serde(default, deserialize_with = "opt_positive_unit")]
+    pub min_confidence: Option<f64>,
+}
+
+fn opt_positive_unit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
+    let value = Option::<f64>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(v) if v.is_finite() && v > 0.0 && v <= 1.0 => Ok(Some(v)),
+        Some(v) => Err(D::Error::custom(format!(
+            "min_confidence must be in (0, 1], not {v}"
+        ))),
     }
 }
 

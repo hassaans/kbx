@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::Path;
 
@@ -9,8 +9,9 @@ use tracing::warn;
 use crate::ledger::Ledger;
 use crate::verdict::{judged_views, promote, store, store_error};
 use crate::{
-    Availability, CandidateView, ClaudeCli, CodexCli, Decision, Judge, JudgeContext, JudgeError,
-    JudgeId, LlamaServer, Ollama, ProbeCache, Verdict, claude, codex, llama_server, ollama,
+    Availability, CandidateView, ClassifierJudge, ClaudeCli, CodexCli, Decision, Judge,
+    JudgeContext, JudgeError, JudgeId, LlamaServer, Ollama, ProbeCache, Verdict, claude, codex,
+    llama_server, ollama,
 };
 
 /// How [`judge_all`] goes about it.
@@ -123,6 +124,17 @@ fn build(
             );
             let host = from_env("KBX_LLAMA_SERVER_HOST").or_else(|| backend.host.clone());
             Box::new(LlamaServer::new(model, host.as_deref()))
+        }
+        JudgeId::Classifier => {
+            let env_model = from_env("KBX_CLASSIFIER_MODEL");
+            let path = named
+                .or(env_model.as_deref())
+                .or(config.classifier.model.as_deref());
+            Box::new(ClassifierJudge::new(
+                path,
+                config.classifier.min_confidence,
+                vault,
+            ))
         }
     }
 }
@@ -258,6 +270,75 @@ pub async fn judge_all(
     tally.unjudged += batches.map(<[_]>::len).sum::<usize>();
     tally.cost_usd = session.ledger.spent();
     Ok(tally)
+}
+
+/// As [`judge_all`], for a confidence-gated pre-filter backend (such as
+/// [`ClassifierJudge`]) with a fallback backend behind it in `[judge].order`.
+///
+/// Confident verdicts (`decision != Unsure && confidence >= min_confidence`)
+/// are stored at \$0; uncertain pairs are NOT stored under the pre-filter and
+/// are returned in the second tuple element for the fallback backend to judge.
+/// When `has_fallback` is false, behaves identically to [`judge_all`].
+pub async fn judge_cascading(
+    judge: &dyn Judge,
+    g: &Graph,
+    views: &[CandidateView],
+    ctx: &JudgeContext,
+    plan: Plan,
+    has_fallback: bool,
+) -> Result<(Tally, Vec<CandidateView>), JudgeError> {
+    let Some(threshold) = judge.min_confidence().filter(|_| has_fallback) else {
+        let tally = judge_all(judge, g, views, ctx, plan).await?;
+        return Ok((tally, Vec::new()));
+    };
+
+    let open = pending(judge, g, views, ctx)?;
+    let waiting: HashSet<&str> = open.iter().map(|view| view.cid.as_str()).collect();
+    let answered: Vec<&CandidateView> = views
+        .iter()
+        .filter(|view| !waiting.contains(view.cid.as_str()))
+        .collect();
+    promote(g, judge.id(), judge.model(), ctx, &answered)?;
+
+    let mut tally = Tally {
+        cached: views.len() - open.len(),
+        ..Tally::default()
+    };
+    let mut fallthrough = Vec::new();
+    let by_cid: HashMap<&str, &CandidateView> = open.iter().map(|v| (v.cid.as_str(), v)).collect();
+
+    for batch in open.chunks(plan.size) {
+        let verdicts = judge.judge(batch, ctx).await?;
+        let mut confident_views = Vec::new();
+        let mut confident_verdicts = Vec::new();
+        for verdict in verdicts {
+            if verdict.decision != Decision::Unsure && verdict.confidence >= threshold {
+                match verdict.decision {
+                    Decision::Accept => tally.accepted += 1,
+                    Decision::Reject => tally.rejected += 1,
+                    Decision::Unsure => {}
+                }
+                if let Some(&view) = by_cid.get(verdict.cid.as_str()) {
+                    confident_views.push(view.clone());
+                }
+                confident_verdicts.push(verdict);
+            } else if let Some(&view) = by_cid.get(verdict.cid.as_str()) {
+                fallthrough.push(view.clone());
+            }
+        }
+        if !confident_verdicts.is_empty() {
+            store(
+                g,
+                judge.id(),
+                judge.model(),
+                &ctx.prompt_hash,
+                &confident_views,
+                ctx,
+                &confident_verdicts,
+            )?;
+        }
+    }
+    Ok((tally, fallthrough))
 }
 
 /// What became of one call.

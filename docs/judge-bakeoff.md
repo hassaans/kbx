@@ -181,3 +181,60 @@ kbx bakeoff --prepare --synthetic \
   take a second set from an embedded mirror. Bodies are short, with a
   median under 15 words, and 14 of the 200 note ends have no body at all, so
   judges and labels both lean on titles.
+
+## Local classifier backend (`classifier`)
+
+§13 M7 adds an optional zero-cost local classifier backend (`classifier`) trained
+on a vault's review history using pure-Rust L2-regularized multinomial logistic
+regression over generator features, ordered/unordered class pairs, lexical
+title/excerpt overlap, and optional cosine similarity from `.kbx/search-index.sqlite`.
+It is inactive and absent from `kbx doctor` unless configured under `[judge.classifier]`.
+
+### Training from exported reviews
+
+Export your reviewed pairs (or train directly from `.kbx/graph.sqlite`):
+
+```sh
+kbx export reviews --jsonl > reviews.jsonl
+kbx train-classifier --input reviews.jsonl --output .kbx/classifier.json --min-confidence 0.85
+```
+
+Enable it in `.kbx/kbx.toml` ahead of an LLM backend so confident pairs
+(`probability >= min_confidence`) are answered locally at $0 and uncertain pairs
+fall through automatically to the next ready backend:
+
+```toml
+[judge]
+order = ["classifier", "claude-cli", "codex-cli", "ollama", "llama-server"]
+
+[judge.classifier]
+model = ".kbx/classifier.json"
+min_confidence = 0.85
+```
+
+### Measuring against the bake-off set
+
+Include `classifier` (or `classifier:<model-path>`) in `kbx bakeoff --models`:
+
+```sh
+kbx bakeoff \
+  --labels "$REPO/tests/fixtures/bakeoff/labels.jsonl" \
+  --doc "$REPO/docs/judge-bakeoff.md" \
+  --models claude-cli,claude-cli:sonnet,codex-cli,ollama:qwen3:14b,ollama:qwen3:8b,classifier:.kbx/classifier.json \
+  --budget-usd 5
+```
+
+On the repository's synthetic fixture (`tests/fixtures/bakeoff/synthetic-labels.jsonl`,
+6 labelled pairs across 3 labels, 10 features, `min_confidence = 0.60`), `kbx train-classifier`
+and `kbx bakeoff --models classifier:...` measured **100.0% train accuracy** and
+**83.3% (5/6) leave-one-out cross-validation accuracy**:
+
+| Backend | Model | Answered | Agreement | Accept | Reject | Relation | Unsure | Errors | Cost | Wall time |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| classifier | classifier | 6/6 | 83.3% (5/6) | 66.7% (2/3) | 100.0% (3/3) | 66.7% (2/3) | 16.7% (1/6) | 0 | $0.0000 | 0.0s |
+
+The single `unsure` pair is the singleton `part_of` class (1 example), which in
+cascade mode routes to the next backend in `[judge].order`. Full 100-pair
+comparison against the LLMs in `## Results` above awaits owner-provided
+`tests/fixtures/bakeoff/labels.jsonl`.
+
