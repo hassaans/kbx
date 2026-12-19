@@ -16,6 +16,7 @@
 
 mod batch;
 mod cache;
+mod classifier;
 mod classify;
 mod claude;
 mod codex;
@@ -37,6 +38,10 @@ use serde::{Deserialize, Serialize};
 
 pub use batch::{CandidateView, NoteView, Views, view_tokens, views, why_proposed};
 pub use cache::{CACHE_FILE, ProbeCache};
+pub use classifier::{
+    ClassifierJudge, ClassifierModel, DEFAULT_L2, DEFAULT_MIN_CONFIDENCE, TrainingExample,
+    TrainingMetrics, cosine_between, extract_features, load_note_vectors, train_classifier,
+};
 pub use classify::confirm_type_proposals;
 pub use claude::ClaudeCli;
 pub use codex::CodexCli;
@@ -46,8 +51,8 @@ pub use prompt::{JudgeContext, SCHEMA, SYSTEM_PROMPT, pair_prompt_hash, prompt_h
 pub use propose::propose_ontology;
 pub use route::{Assignment, Routes, route};
 pub use run::{
-    Plan, Selection, Tally, backend, backend_with_model, backends, first_ready, judge_all, pending,
-    pinned_backends,
+    Plan, Selection, Tally, backend, backend_with_model, backends, first_ready, judge_all,
+    judge_cascading, pending, pinned_backends,
 };
 pub use verdict::{Decision, Verdict};
 
@@ -91,6 +96,12 @@ pub trait Judge: Send + Sync {
     fn probe_quote(&self) -> f64 {
         0.0
     }
+    /// Minimum probability threshold for a confidence-gated pre-filter backend
+    /// (such as [`ClassifierJudge`]). Pairs below this threshold fall through to
+    /// the next ready backend in `[judge].order`. LLM backends return `None`.
+    fn min_confidence(&self) -> Option<f64> {
+        None
+    }
     /// What [`Judge::available`] has spent so far, in USD.
     fn probe_spend(&self) -> f64 {
         0.0
@@ -108,10 +119,13 @@ pub enum JudgeId {
     Ollama,
     /// A local llama.cpp server.
     LlamaServer,
+    /// Optional local trained classifier (active only when configured under
+    /// `[judge.classifier]`).
+    Classifier,
 }
 
 impl JudgeId {
-    /// Every backend, in the §6.1 order.
+    /// Every standard LLM backend, in the §6.1 order.
     pub const ALL: [JudgeId; 4] = [
         JudgeId::ClaudeCli,
         JudgeId::CodexCli,
@@ -126,11 +140,15 @@ impl JudgeId {
             JudgeId::CodexCli => "codex-cli",
             JudgeId::Ollama => "ollama",
             JudgeId::LlamaServer => "llama-server",
+            JudgeId::Classifier => "classifier",
         }
     }
 
     /// The backend called `name`, if this build has it.
     pub fn parse(name: &str) -> Option<JudgeId> {
+        if name == JudgeId::Classifier.as_str() {
+            return Some(JudgeId::Classifier);
+        }
         JudgeId::ALL.into_iter().find(|id| id.as_str() == name)
     }
 }

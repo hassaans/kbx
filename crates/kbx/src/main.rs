@@ -9,6 +9,7 @@ mod ontology_cmd;
 mod qmd;
 mod review;
 mod suggest;
+mod train;
 mod tui;
 mod watch;
 
@@ -397,6 +398,24 @@ enum Command {
         #[command(subcommand)]
         command: ontology_cmd::OntologyCommand,
     },
+    /// Train a compact local classifier judge from `reviews` or an exported
+    /// `kbx export reviews --jsonl` file.
+    TrainClassifier {
+        /// Optional JSONL file from `kbx export reviews --jsonl` (defaults to
+        /// reading the vault's `reviews` table directly).
+        #[arg(long, value_name = "FILE")]
+        input: Option<PathBuf>,
+        /// Where to write the trained JSON model (defaults to `.kbx/classifier.json`).
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Default confidence threshold in (0, 1] for local decisions before
+        /// falling through to the next judge backend.
+        #[arg(long, default_value_t = 0.85, value_parser = parse_confidence)]
+        min_confidence: f64,
+        /// L2 regularization strength.
+        #[arg(long, default_value_t = 0.1, value_parser = parse_minutes)]
+        l2: f64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -596,6 +615,17 @@ fn main() -> ExitCode {
         } => export::import_reviews(file.as_deref()),
         Command::Doctor { fix } => doctor::run(fix),
         Command::Ontology { command } => ontology_cmd::run(command),
+        Command::TrainClassifier {
+            input,
+            output,
+            min_confidence,
+            l2,
+        } => train::run(train::Options {
+            input,
+            output,
+            min_confidence,
+            l2,
+        }),
     };
     match result {
         Ok(code) => code,
@@ -944,5 +974,13 @@ fn parse_positive_usize(text: &str) -> Result<usize, String> {
     match text.parse::<usize>() {
         Ok(n) if n > 0 => Ok(n),
         _ => Err(format!("`{text}` must be a positive integer")),
+    }
+}
+
+/// Confidence threshold in `(0, 1]` for `kbx train-classifier --min-confidence`.
+fn parse_confidence(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(c) if c.is_finite() && c > 0.0 && c <= 1.0 => Ok(c),
+        _ => Err(format!("`{text}` must be in (0, 1]")),
     }
 }

@@ -19,8 +19,8 @@ use kbx_gen::{
 };
 use kbx_judge::{
     Availability, Judge as Backend, JudgeContext, JudgeId, Plan, Tally, backend, backends,
-    confirm_type_proposals, first_ready, judge_all, pending, pinned_backends, route, view_tokens,
-    views,
+    confirm_type_proposals, first_ready, judge_all, judge_cascading, pending, pinned_backends,
+    route, view_tokens, views,
 };
 use tokio::runtime;
 use tracing::warn;
@@ -48,6 +48,8 @@ pub enum Judge {
     Ollama,
     /// A local llama-server.
     LlamaServer,
+    /// A local trained classifier model (`[judge.classifier]`).
+    Classifier,
     /// Nobody: stop at the candidates.
     None,
 }
@@ -495,6 +497,7 @@ fn eligible(
         Judge::CodexCli => Some(JudgeId::CodexCli),
         Judge::Ollama => Some(JudgeId::Ollama),
         Judge::LlamaServer => Some(JudgeId::LlamaServer),
+        Judge::Classifier => Some(JudgeId::Classifier),
     };
     match named {
         Some(id) => (vec![backend(id, config, vault)], Vec::new(), named),
@@ -595,10 +598,41 @@ fn judge(
             let mut reported = 0.0;
             for assignment in &routes.assignments {
                 let judge = assignment.judge.as_ref();
-                let tally = judge_all(judge, graph, &assignment.views, context, plan).await?;
-                print_tally(judge.id(), judge.model(), &tally, reported, plan.budget_usd);
-                plan.spent_usd = tally.cost_usd.unwrap_or(plan.spent_usd);
-                reported = tally.cost_usd.unwrap_or(reported);
+                let is_general_classifier = routes.chosen == Some(judge.id())
+                    && judge.min_confidence().is_some()
+                    && routes.fallback.is_some();
+                if is_general_classifier {
+                    let (tally, fallthrough) =
+                        judge_cascading(judge, graph, &assignment.views, context, plan, true)
+                            .await?;
+                    print_tally(judge.id(), judge.model(), &tally, reported, plan.budget_usd);
+                    if !fallthrough.is_empty()
+                        && let Some(fallback) = routes.fallback.as_deref()
+                    {
+                        println!(
+                            "  routed {} uncertain pairs to {} ({})",
+                            fallthrough.len(),
+                            fallback.id(),
+                            fallback.model()
+                        );
+                        let fb_tally =
+                            judge_all(fallback, graph, &fallthrough, context, plan).await?;
+                        print_tally(
+                            fallback.id(),
+                            fallback.model(),
+                            &fb_tally,
+                            reported,
+                            plan.budget_usd,
+                        );
+                        plan.spent_usd = fb_tally.cost_usd.unwrap_or(plan.spent_usd);
+                        reported = fb_tally.cost_usd.unwrap_or(reported);
+                    }
+                } else {
+                    let tally = judge_all(judge, graph, &assignment.views, context, plan).await?;
+                    print_tally(judge.id(), judge.model(), &tally, reported, plan.budget_usd);
+                    plan.spent_usd = tally.cost_usd.unwrap_or(plan.spent_usd);
+                    reported = tally.cost_usd.unwrap_or(reported);
+                }
             }
             Ok(())
         })

@@ -23,6 +23,10 @@ pub struct Routes {
     pub assignments: Vec<Assignment>,
     /// The backend chosen for pairs with no pin, if one was ready.
     pub chosen: Option<JudgeId>,
+    /// Next ready backend in `[judge].order` when [`Routes::chosen`] is a
+    /// confidence-gated pre-filter (such as `classifier`) so uncertain pairs
+    /// fall through automatically.
+    pub fallback: Option<Box<dyn Judge>>,
     /// What was found of the backends that can't be used.
     pub passed_over: Vec<(JudgeId, Availability)>,
     /// Pairs kept from [`Routes::chosen`] by `[judge.overrides]`.
@@ -51,14 +55,26 @@ pub async fn route(
     pinned: Vec<Box<dyn Judge>>,
     budget_usd: Option<f64>,
 ) -> rusqlite::Result<Routes> {
-    let selection = first_ready(general, budget_usd).await;
-    let mut routes = Routes {
-        passed_over: selection.passed_over,
-        probes_usd: selection.probes_usd,
-        halted: selection.halted,
-        ..Routes::default()
-    };
-    if let Some(judge) = selection.chosen {
+    let mut routes = Routes::default();
+    let mut chosen_judge: Option<Box<dyn Judge>> = None;
+    let mut remaining_general: Vec<Box<dyn Judge>> = Vec::new();
+    let mut iter = general.into_iter();
+    while let Some(judge) = iter.next() {
+        match probe(judge.as_ref(), &mut routes.probes_usd, budget_usd).await {
+            None => {
+                routes.halted = true;
+                break;
+            }
+            Some(Availability::Ready) => {
+                chosen_judge = Some(judge);
+                remaining_general.extend(iter);
+                break;
+            }
+            Some(availability) => routes.passed_over.push((judge.id(), availability)),
+        }
+    }
+    if let Some(judge) = chosen_judge {
+        let wants_fallback = judge.min_confidence().is_some();
         let found = views(g, vault, exclusions, candidates, overrides, judge.id())?;
         routes.chosen = Some(judge.id());
         routes.pinned = found.pinned;
@@ -67,20 +83,35 @@ pub async fn route(
             judge,
             views: found.ready,
         });
+        if wants_fallback && !remaining_general.is_empty() {
+            let next = first_ready(
+                remaining_general,
+                budget_usd.map(|b| (b - routes.probes_usd).max(0.0)),
+            )
+            .await;
+            routes.probes_usd += next.probes_usd;
+            routes.passed_over.extend(next.passed_over);
+            routes.halted |= next.halted;
+            routes.fallback = next.chosen;
+        }
     }
     for judge in pinned {
         let id = judge.id();
         if routes.chosen == Some(id) || routes.passed_over.iter().any(|seen| seen.0 == id) {
             continue;
         }
-        let Some(availability) = probe(judge.as_ref(), &mut routes.probes_usd, budget_usd).await
-        else {
-            routes.halted = true;
-            continue;
-        };
-        if availability != Availability::Ready {
-            routes.passed_over.push((id, availability));
-            continue;
+        let already_ready = routes.fallback.as_ref().is_some_and(|f| f.id() == id);
+        if !already_ready {
+            let Some(availability) =
+                probe(judge.as_ref(), &mut routes.probes_usd, budget_usd).await
+            else {
+                routes.halted = true;
+                continue;
+            };
+            if availability != Availability::Ready {
+                routes.passed_over.push((id, availability));
+                continue;
+            }
         }
         let found = pinned_views(g, vault, exclusions, candidates, overrides, id)?;
         routes.unreadable += found.unreadable;

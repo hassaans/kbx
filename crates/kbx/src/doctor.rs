@@ -335,29 +335,50 @@ fn check_judges(
         .iter()
         .filter_map(|name| JudgeId::parse(name))
         .collect();
-    let rest = JudgeId::ALL.into_iter().filter(|id| !order.contains(id));
+    let mut rest: Vec<JudgeId> = JudgeId::ALL
+        .into_iter()
+        .filter(|id| !order.contains(id))
+        .collect();
+    // Show `classifier` only when a model is configured or listed in `[judge].order`.
+    if config.classifier.model.is_some() && !order.contains(&JudgeId::Classifier) {
+        rest.push(JudgeId::Classifier);
+    }
     let mut rows = Vec::new();
     let mut chosen = None;
+    let mut fallback = None;
     for id in order.iter().copied().chain(rest) {
         let backend = backend(id, config, vault);
         let availability = runtime.block_on(backend.available());
         let ready = availability == Availability::Ready;
         let status = if ready { Status::Ok } else { Status::Warn };
-        // Ollama's depends on the memory free, so it's worth seeing.
+        // Ollama's depends on the memory free, and classifier's shows its model + threshold.
         let detail = match id {
             JudgeId::Ollama => format!("{availability} ({})", backend.model()),
+            JudgeId::Classifier if ready => format!(
+                "{availability} ({}, min_confidence={:.2})",
+                backend.model(),
+                backend.min_confidence().unwrap_or(0.85)
+            ),
             _ => availability.to_string(),
         };
         rows.push((id.to_string(), (status, detail)));
         if ready && order.contains(&id) {
-            chosen = chosen.or(Some(id));
+            if chosen.is_none() {
+                chosen = Some(id);
+            } else if chosen == Some(JudgeId::Classifier) && fallback.is_none() {
+                fallback = Some(id);
+            }
         }
     }
     rows.push((
         "judge".to_string(),
-        match chosen {
-            Some(id) => (Status::Ok, format!("{id} would be chosen")),
-            None => {
+        match (chosen, fallback) {
+            (Some(JudgeId::Classifier), Some(next)) => (
+                Status::Ok,
+                format!("classifier would be chosen (uncertain pairs -> {next})"),
+            ),
+            (Some(id), _) => (Status::Ok, format!("{id} would be chosen")),
+            (None, _) => {
                 let detail = "none ready; `kbx suggest` would leave candidates unjudged";
                 (Status::Warn, detail.to_string())
             }
