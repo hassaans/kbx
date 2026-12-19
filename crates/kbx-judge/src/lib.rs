@@ -16,6 +16,7 @@
 
 mod batch;
 mod cache;
+mod classify;
 mod claude;
 mod codex;
 mod http;
@@ -36,6 +37,7 @@ use serde::{Deserialize, Serialize};
 
 pub use batch::{CandidateView, NoteView, Views, view_tokens, views, why_proposed};
 pub use cache::{CACHE_FILE, ProbeCache};
+pub use classify::confirm_type_proposals;
 pub use claude::ClaudeCli;
 pub use codex::CodexCli;
 pub use llama_server::LlamaServer;

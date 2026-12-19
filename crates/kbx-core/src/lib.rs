@@ -28,6 +28,7 @@ mod ontology_ops;
 mod path;
 mod review;
 mod section;
+mod type_review;
 mod vault;
 mod writer;
 
@@ -40,7 +41,7 @@ pub use exclude::{DEFAULT_EXCLUDE, ExcludeError, Excluded, Exclusions, MAX_MASK,
 pub use export::{
     DEFAULT_NAMESPACE, EdgeRow, ImportError, NOTE_NAMESPACE, Review, parse_reviews, turtle,
 };
-pub use graph::{Graph, GraphStats, Neighbor, Node, has_verdict_pair_hash};
+pub use graph::{Graph, GraphStats, Neighbor, Node, has_type_tables, has_verdict_pair_hash};
 pub use index::{
     DuplicateId, EmptiedFolder, GitignoreCounts, IndexError, IndexOptions, IndexReport, IndexState,
     LeftOut, MENTIONS, count_note_files, emptied_folder, emptied_folders, excluded_notes,
@@ -71,8 +72,12 @@ pub use review::{
     suppressed_pairs, sync_stage, unreject, unstage, written_paths,
 };
 pub use section::{Block, Section, section_key};
+pub use type_review::{
+    AcceptedType, TypeAcceptOutcome, TypeEvidence, TypeProposal, TypeReviewError, accept_type,
+    accepted_types, pending_type_proposals, reject_type, rejected_type_pairs, store_type_proposals,
+};
 pub use vault::{Finding, FindingCode, Resolved, ResolvedVia, Resolver, Severity, Vault};
 pub use writer::{
-    StagedEntry, WriteError, add_relation, proposed_ids, set_reviewed, stage_entries,
+    StagedEntry, WriteError, add_relation, proposed_ids, set_reviewed, set_type, stage_entries,
     unstage_entries, write_atomic,
 };

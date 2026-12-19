@@ -8,9 +8,10 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kbx_core::{
-    AcceptedRelation, Decision, Graph, IndexError, IndexOptions, IndexState, Item, Ontology,
-    Preview, Project, Queue, ReviewError, STRIKES, accepted_relations, cid, index_state,
-    index_vault, suppressed_pairs, written_paths,
+    AcceptedRelation, AcceptedType, Decision, Graph, IndexError, IndexOptions, IndexState, Item,
+    Ontology, Preview, Project, Queue, ReviewError, STRIKES, TypeProposal, accepted_relations,
+    accepted_types, cid, index_state, index_vault, pending_type_proposals, suppressed_pairs,
+    written_paths,
 };
 use serde_json::{Value, json};
 use tracing::warn;
@@ -131,12 +132,22 @@ impl Session {
     }
 }
 
-pub fn run(json: bool, accepted: bool) -> Result<ExitCode, Box<dyn Error>> {
-    let session = if json || accepted {
+pub fn run(json: bool, accepted: bool, types: bool) -> Result<ExitCode, Box<dyn Error>> {
+    let session = if json || accepted || types {
         Session::read_only()?
     } else {
         Session::open()?
     };
+    if types {
+        if accepted {
+            let held_types = accepted_types(&session.graph)?;
+            print_accepted_types(&held_types, json);
+        } else {
+            let proposals = pending_type_proposals(&session.graph, &session.ontology)?;
+            print_type_proposals(&proposals, json);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let held = accepted_relations(session.graph.connection())?;
     if accepted {
         print_accepted(&session, &held, json)?;
@@ -540,4 +551,143 @@ pub fn list_suppressed() -> Result<ExitCode, Box<dyn Error>> {
         println!("{} {a} {b}", cid(&a, &b));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn print_type_proposals(proposals: &[TypeProposal], json: bool) {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(proposals).unwrap_or_else(|_| "[]".to_string())
+        );
+        return;
+    }
+    if proposals.is_empty() {
+        println!("no type proposals to review");
+        return;
+    }
+    for p in proposals {
+        let mut signals = Vec::new();
+        if !p.evidence.neighbor_votes.is_empty() {
+            signals.push("neighbors");
+        }
+        if !p.evidence.vector_votes.is_empty() {
+            signals.push("vectors");
+        }
+        if !p.evidence.folder_votes.is_empty() {
+            signals.push("folder");
+        }
+        if p.evidence.judge_class.is_some() {
+            signals.push("judge");
+        }
+        println!(
+            "{}  {} -> {}  (score {:.2}, signals: {})  {}",
+            p.note_id,
+            p.current_class,
+            p.proposed_class,
+            p.score,
+            signals.join("+"),
+            p.title
+        );
+    }
+}
+
+fn print_accepted_types(held: &[AcceptedType], json: bool) {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(held).unwrap_or_else(|_| "[]".to_string())
+        );
+        return;
+    }
+    if held.is_empty() {
+        println!("no accepted types in .kbx");
+        return;
+    }
+    for item in held {
+        println!("{}  {}  {}", item.note_id, item.class, item.title);
+    }
+}
+
+/// `kbx accept-type`: applies proposed (or `--class`) types in `.kbx/` with a
+/// unified preview diff by default, or writes `type:` to frontmatter atomically
+/// when `[write] frontmatter = true` (unless `--no-write`).
+pub fn accept_type(
+    notes: &[String],
+    class: &Option<String>,
+    reason: &Option<String>,
+    no_write: bool,
+) -> Result<ExitCode, Box<dyn Error>> {
+    let mut session = Session::open()?;
+    let write_fm = session.writes_notes() && !no_write;
+    let mut written = Vec::new();
+    let mut diffs = Vec::new();
+    let mut code = ExitCode::SUCCESS;
+    for note_id in notes {
+        match kbx_core::accept_type(
+            &session.graph,
+            &session.project.vault,
+            &session.ontology,
+            note_id,
+            class.as_deref(),
+            reason.as_deref(),
+            write_fm,
+        ) {
+            Ok(outcome) => {
+                if let Some(path) = outcome.written {
+                    println!("accepted type for {}: {}", outcome.note_id, outcome.class);
+                    println!("  wrote {}", path.display());
+                    written.push(path);
+                } else {
+                    println!(
+                        "accepted type for {}, not written: {}",
+                        outcome.note_id, outcome.class
+                    );
+                    if let Some(diff) = outcome.diff {
+                        diffs.push(diff);
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("error: {note_id}: {error}");
+                code = ExitCode::FAILURE;
+            }
+        }
+    }
+    if !written.is_empty() {
+        session.reindex(&written)?;
+    }
+    for diff in diffs {
+        match stdout().is_terminal() {
+            true => print!("{}", tui::plain(&diff)),
+            false => print!("{diff}"),
+        }
+    }
+    Ok(code)
+}
+
+/// `kbx reject-type`: rejects proposed (or previously accepted) note types so
+/// deterministic proposals will not suggest them again.
+pub fn reject_type(
+    notes: &[String],
+    class: &Option<String>,
+    reason: &Option<String>,
+) -> Result<ExitCode, Box<dyn Error>> {
+    let session = Session::open()?;
+    let mut code = ExitCode::SUCCESS;
+    for note_id in notes {
+        match kbx_core::reject_type(
+            &session.graph,
+            &session.ontology,
+            note_id,
+            class.as_deref(),
+            reason.as_deref(),
+        ) {
+            Ok((id, cls)) => println!("rejected type for {id}: {cls}"),
+            Err(error) => {
+                eprintln!("error: {note_id}: {error}");
+                code = ExitCode::FAILURE;
+            }
+        }
+    }
+    Ok(code)
 }

@@ -20,6 +20,7 @@ mod search;
 mod sections;
 mod snapshot;
 mod structure;
+mod types;
 
 use std::io;
 use std::path::Path;
@@ -46,6 +47,7 @@ pub use schema::SchemaGap;
 pub use search::{Hit, QmdSearch, Query, Search, SearchError, qmd_failure};
 pub use sections::{forget_sections, place_sections};
 pub use structure::{AdamicAdar, CommonNeighbors, TwoHopBridge};
+pub use types::{TypeSuggestOptions, suggest_types};
 
 /// One signal that two notes should be linked.
 ///
