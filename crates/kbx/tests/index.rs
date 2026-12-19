@@ -382,6 +382,7 @@ fn the_database_has_the_section_4_schema_in_wal_mode() {
                 "cost_usd",
                 "cached_tokens",
                 "created_at",
+                "direction",
             ],
         ),
         (

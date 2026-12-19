@@ -181,6 +181,7 @@ pub fn apply(
             rel: &relation.rel,
             reason: None,
             as_written: true,
+            model_direction: None,
             preview: preview.as_deref_mut(),
         };
         match write_accepted(&tx, vault, ontology, &relation.cid, &candidate, accepting) {

@@ -11,11 +11,12 @@ use serde_json::{Map, Value};
 
 use super::{
     Accepted, AcceptedRelation, Decision, Deferred, OnDisk, Preview, Rejected, ReviewError, accept,
-    accept_unwritten, defer, judged_rel, ordered, reject, runs_forward, section_anchor,
+    accept_unwritten, defer, judged_direction, judged_rel, ordered, reject, runs_forward,
+    section_anchor,
 };
 use crate::graph::{Graph, has_accepted_rel, has_candidate_sections};
 use crate::note::split_frontmatter;
-use crate::ontology::{NONE, Ontology};
+use crate::ontology::{NONE, Ontology, VerdictDirection};
 
 /// The verdict that puts a candidate at the end of the queue, unranked (§6.3).
 ///
@@ -73,19 +74,23 @@ pub struct Item {
     pub why_proposed: Vec<String>,
     /// The latest verdict: `accept`, `reject` or `unsure`.
     pub verdict: Option<String>,
+    /// The direction chosen by the judge (`src_to_dst` or `dst_to_src`), used
+    /// when `rel` has `direction: from_model`.
+    pub direction: Option<VerdictDirection>,
     /// Why the latest verdict says so.
     pub rationale: Option<String>,
 }
 
 impl Item {
     /// Whether [`accept`] would write [`Item::rel`] from `dst` to `src`, because
-    /// the schema reads it that way. Where nothing says, the order stands.
+    /// the schema or (for `direction: from_model`) the judge reads it that way.
+    /// Where nothing says, the order stands.
     pub fn swapped(&self, ontology: &Ontology) -> bool {
         let key = self.rel.as_deref().and_then(|rel| ontology.lookup(rel));
         let (Some(key), Some(src), Some(dst)) = (key, &self.src_class, &self.dst_class) else {
             return false;
         };
-        runs_forward(ontology, &key, src, dst) == Some(false)
+        runs_forward(ontology, &key, src, dst, self.direction) == Some(false)
     }
 
     fn unranked(&self) -> bool {
@@ -216,8 +221,11 @@ impl Queue {
         if !Queue::relations(ontology).contains(&rel) {
             return Err(ReviewError::UnknownRelation(rel.to_string()));
         }
-        let item = self.items.get_mut(self.at);
-        item.ok_or(ReviewError::EmptyQueue)?.rel = Some(rel.to_string());
+        let item = self.items.get_mut(self.at).ok_or(ReviewError::EmptyQueue)?;
+        if item.rel.as_deref() != Some(rel) {
+            item.direction = None;
+        }
+        item.rel = Some(rel.to_string());
         Ok(())
     }
 
@@ -353,12 +361,18 @@ fn item(connection: &Connection, row: &Row<'_>) -> rusqlite::Result<Item> {
     let features: Option<String> = row.get(7)?;
     let (verdict, rationale) = latest_verdict(connection, &cid)?.unwrap_or_default();
     let accepted: Option<String> = row.get(12)?;
+    let unwritten = accepted.is_some();
+    let (rel, direction) = match accepted {
+        Some(rel) => (Some(rel), None),
+        None => (
+            judged_rel(connection, &cid)?,
+            judged_direction(connection, &cid)?,
+        ),
+    };
     Ok(Item {
-        unwritten: accepted.is_some(),
-        rel: match accepted {
-            Some(rel) => Some(rel),
-            None => judged_rel(connection, &cid)?,
-        },
+        unwritten,
+        rel,
+        direction,
         src_anchor: address(connection, &src, src_section.as_deref())?,
         dst_anchor: address(connection, &dst, dst_section.as_deref())?,
         src_section,

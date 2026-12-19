@@ -267,3 +267,52 @@ judge:
     let err = Ontology::parse(dup_source_key).unwrap_err().to_string();
     assert!(err.contains("shared_ref"), "{err}");
 }
+
+#[test]
+fn relation_direction_acyclic_and_disjoint_validation() {
+    let ont = Ontology::parse(EXAMPLE).unwrap();
+    assert_eq!(ont.effective_direction("part_of"), Direction::FromModel);
+    assert_eq!(ont.effective_direction("depends_on"), Direction::FromSchema);
+    assert!(ont.relations["part_of"].acyclic);
+    assert!(ont.relations["depends_on"].acyclic);
+    assert!(ont.relations["supersedes"].acyclic);
+
+    let sym_acyclic = r#"version: 2
+classes: {Note: {description: "N"}}
+relations:
+  see_also: {inverse: see_also, domain: [any], range: [any], weight: 0.3, symmetric: true, acyclic: true}
+judge: {vocabulary: [see_also, none], direction: from_schema}
+"#;
+    assert!(
+        Ontology::parse(sym_acyclic)
+            .unwrap_err()
+            .to_string()
+            .contains("acyclic")
+    );
+
+    let sym_model_dir = r#"version: 2
+classes: {Note: {description: "N"}}
+relations:
+  see_also: {inverse: see_also, domain: [any], range: [any], weight: 0.3, symmetric: true, direction: from_model}
+judge: {vocabulary: [see_also, none], direction: from_schema}
+"#;
+    assert!(
+        Ontology::parse(sym_model_dir)
+            .unwrap_err()
+            .to_string()
+            .contains("from_model")
+    );
+
+    let unknown_disjoint = r#"version: 2
+classes: {Note: {description: "N"}}
+relations:
+  part_of: {inverse: has_part, domain: [any], range: [any], weight: 1.0, disjoint_with: [ghost]}
+judge: {vocabulary: [part_of, none], direction: from_schema}
+"#;
+    assert!(
+        Ontology::parse(unknown_disjoint)
+            .unwrap_err()
+            .to_string()
+            .contains("ghost")
+    );
+}

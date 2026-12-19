@@ -862,3 +862,104 @@ fn a_decision_from_before_the_accepted_table_stays_in_the_queue_until_accepted()
     assert_eq!(edges(&vault), see_also());
     assert_eq!(vault.ok(&["review", "--json"]).trim(), "[]");
 }
+
+#[test]
+fn from_model_direction_respects_judge_while_from_schema_stays_schema_decided() {
+    let vault = small();
+    vault.write(
+        ".kbx/ontology.yaml",
+        r#"version: 2
+classes:
+  Note: {description: "N"}
+relations:
+  part_of:    {inverse: has_part, domain: [any], range: [any], weight: 1.0, direction: from_model, acyclic: true}
+  related_to: {inverse: related_from, domain: [any], range: [any], weight: 0.5, direction: from_schema}
+judge:
+  vocabulary: [part_of, related_to, none]
+  direction: from_schema
+"#,
+    );
+    vault.ok(&["index"]);
+
+    // Candidate has src = "a" (whole), dst = "b" (component); judge says `part_of` runs dst_to_src (`b -part_of-> a`).
+    candidate(&vault, "c_part", "a", "b");
+    db(&vault)
+        .execute(
+            "INSERT INTO verdicts (cid, backend, model, prompt_hash, verdict, rel, confidence, rationale, created_at, direction)
+             VALUES ('c_part', 'claude-cli', 'haiku', 'h', 'accept', 'part_of', 0.95, 'b is part of a', 1, 'dst_to_src')",
+            [],
+        )
+        .unwrap();
+
+    // `review --json` already flips the preview direction because `part_of` is `from_model`.
+    let review = vault.ok(&["review", "--json"]);
+    assert!(
+        review.contains("\"cid\": \"c_part\"") || review.contains("\"cid\":\"c_part\""),
+        "{review}"
+    );
+
+    vault.ok(&["accept", "c_part"]);
+    assert!(
+        edges(&vault).contains(&edge("b", "a", "part_of", "kbx")),
+        "expected b -part_of-> a from dst_to_src verdict, got: {:?}",
+        edges(&vault)
+    );
+    assert!(
+        edges(&vault).contains(&edge("a", "b", "has_part", "derived")),
+        "{:?}",
+        edges(&vault)
+    );
+
+    // For `related_to` (`direction: from_schema`), a `dst_to_src` verdict is ignored and candidate order (`d1 -> d2`) stands.
+    candidate(&vault, "c_schema", "d1", "d2");
+    db(&vault)
+        .execute(
+            "INSERT INTO verdicts (cid, backend, model, prompt_hash, verdict, rel, confidence, rationale, created_at, direction)
+             VALUES ('c_schema', 'claude-cli', 'haiku', 'h', 'accept', 'related_to', 0.9, 'schema decides', 1, 'dst_to_src')",
+            [],
+        )
+        .unwrap();
+    vault.ok(&["accept", "c_schema"]);
+    assert!(
+        edges(&vault).contains(&edge("d1", "d2", "related_to", "kbx")),
+        "from_schema must keep candidate order d1 -> d2, got: {:?}",
+        edges(&vault)
+    );
+}
+
+#[test]
+fn accept_refuses_acyclic_cycles_and_disjoint_conflicts() {
+    let vault = small();
+    vault.write(
+        ".kbx/ontology.yaml",
+        r#"version: 2
+classes:
+  Note: {description: "N"}
+relations:
+  part_of:     {inverse: has_part, domain: [any], range: [any], weight: 1.0, direction: from_model, acyclic: true, disjoint_with: [contradicts]}
+  contradicts: {inverse: contradicts, domain: [any], range: [any], weight: 0.7, symmetric: true}
+judge:
+  vocabulary: [part_of, contradicts, none]
+  direction: from_schema
+"#,
+    );
+    vault.ok(&["index"]);
+
+    // Accept a -part_of-> b.
+    candidate(&vault, "c1", "a", "b");
+    vault.ok(&["accept", "c1", "--rel", "part_of"]);
+
+    // Attempting b -part_of-> a must be refused as `rel.cycle`.
+    candidate(&vault, "c_cycle", "b", "a");
+    let cycle_out = vault.kbx(&["accept", "c_cycle", "--rel", "part_of"]);
+    assert!(!cycle_out.status.success());
+    let cycle_err = String::from_utf8_lossy(&cycle_out.stderr);
+    assert!(cycle_err.contains("rel.cycle"), "{cycle_err}");
+
+    // Attempting a -contradicts-> b must be refused as `rel.disjoint`.
+    candidate(&vault, "c_disjoint", "a", "b");
+    let disjoint_out = vault.kbx(&["accept", "c_disjoint", "--rel", "contradicts"]);
+    assert!(!disjoint_out.status.success());
+    let disjoint_err = String::from_utf8_lossy(&disjoint_out.stderr);
+    assert!(disjoint_err.contains("rel.disjoint"), "{disjoint_err}");
+}

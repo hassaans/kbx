@@ -62,9 +62,13 @@ would clearly want the other, but no stronger relation fits.
 - Do not infer a relation from shared vocabulary alone. Two notes using the same
   words may have nothing to do with each other.
 - `why_proposed` explains why the pair was proposed. It is a hint, not evidence.
-- Direction is informational. Pick the relation that holds between the two notes
-  whichever way it reads; the tool decides the direction from each relation's
-  domain and range, so never reject a pair because `src` and `dst` look swapped.
+- Direction: always set `direction` to `src_to_dst` if `src` is the subject of
+  `rel` (`src -rel-> dst`) or `dst_to_src` if `dst` is the subject (`dst -rel-> src`).
+  For relations marked `direction: from_model` (such as `part_of`), the tool uses
+  your `direction` directly (e.g., for `part_of`, the component/part must point to
+  the whole: `component -part_of-> whole`). For `from_schema` relations, the tool
+  enforces direction from domain and range, so never reject a pair just because
+  `src` and `dst` look swapped.
 - Do not use any tools. Everything you need is in the pair.
 
 ## Output
@@ -75,4 +79,6 @@ For each pair return `cid`, then:
 - `verdict`: `accept` if a relation holds, `reject` if none does, `unsure` if the
   excerpts don't settle it.
 - `rel`: the relation, or `none` when the verdict is `reject`.
+- `direction`: `src_to_dst` when `src -rel-> dst`, or `dst_to_src` when
+  `dst -rel-> src` (use `src_to_dst` for symmetric relations or `none`).
 - `confidence`: from 0 to 1, how sure you are of the verdict.

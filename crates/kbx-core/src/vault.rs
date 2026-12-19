@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -87,6 +87,10 @@ pub enum FindingCode {
     SchemaGap,
     /// An `exclusive` relation has more than one target.
     RelCardinality,
+    /// An `acyclic` relation forms a cycle or self-loop.
+    RelCycle,
+    /// Two relations declared `disjoint_with` hold between the same pair of notes.
+    RelDisjoint,
     /// A link resolved by filename only, to a note with an id of its own. A
     /// note whose id comes from its path has nothing steadier to link by.
     LinkUnstable,
@@ -146,6 +150,8 @@ impl FindingCode {
             FindingCode::RelDomain => "rel.domain",
             FindingCode::SchemaGap => "schema.gap",
             FindingCode::RelCardinality => "rel.cardinality",
+            FindingCode::RelCycle => "rel.cycle",
+            FindingCode::RelDisjoint => "rel.disjoint",
             FindingCode::LinkUnstable => "link.unstable",
             FindingCode::LinkUnresolved => "link.unresolved",
             FindingCode::NoteInvalid => "note.invalid",
@@ -290,10 +296,18 @@ impl Vault {
 
     /// Validates every note, ordered by path and then line.
     pub fn validate(&self, ontology: &Ontology) -> Vec<Finding> {
+        let constraints = self.constraint_graph(ontology);
         let mut findings: Vec<Finding> = self
             .notes
             .iter()
-            .flat_map(|note| self.validate_note(note, ontology))
+            .flat_map(|note| {
+                self.validate_note_with_constraints(
+                    note,
+                    ontology,
+                    &HashSet::new(),
+                    constraints.as_ref(),
+                )
+            })
             .collect();
         findings.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
         findings
@@ -303,16 +317,80 @@ impl Vault {
     /// `link.unresolved` only on files the author changed, so `kbx lint` calls
     /// this on those alone.
     pub fn validate_note(&self, note: &Note, ontology: &Ontology) -> Vec<Finding> {
-        self.validate_note_with(note, ontology, &HashSet::new())
+        let constraints = self.constraint_graph(ontology);
+        self.validate_note_with_constraints(note, ontology, &HashSet::new(), constraints.as_ref())
+    }
+
+    /// Builds the vault-wide directed/pair edge index needed for `acyclic` and
+    /// `disjoint_with` checks once across all notes. Returns `None` when the
+    /// ontology defines neither constraint.
+    pub(crate) fn constraint_graph(&self, ontology: &Ontology) -> Option<ConstraintGraph> {
+        if !ontology.has_graph_constraints() {
+            return None;
+        }
+        let mut acyclic_adj: HashMap<String, HashMap<String, BTreeSet<String>>> = HashMap::new();
+        let mut pair_rels: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+
+        for (index, note) in self.notes.iter().enumerate() {
+            // Only winning holders participate in graph edges, matching `kbx index`.
+            if self.holders.get(&note.id).and_then(|h| h.first()).copied() != Some(index) {
+                continue;
+            }
+            for (rel_key, links) in note_relation_links(note, ontology) {
+                let needs_acyclic = rel_key.relation.acyclic;
+                let needs_disjoint = !rel_key.relation.disjoint_with.is_empty()
+                    || ontology
+                        .relations
+                        .values()
+                        .any(|r| r.disjoint_with.iter().any(|d| d == rel_key.name));
+                if !needs_acyclic && !needs_disjoint {
+                    continue;
+                }
+                for link in links {
+                    let Some(resolved) = self.resolve(&link) else {
+                        continue;
+                    };
+                    let (src, dst) = if rel_key.inverted {
+                        (&resolved.note.id, &note.id)
+                    } else {
+                        (&note.id, &resolved.note.id)
+                    };
+                    if needs_acyclic {
+                        acyclic_adj
+                            .entry(rel_key.name.to_string())
+                            .or_default()
+                            .entry(src.clone())
+                            .or_default()
+                            .insert(dst.clone());
+                    }
+                    if needs_disjoint {
+                        let pair = if src <= dst {
+                            (src.clone(), dst.clone())
+                        } else {
+                            (dst.clone(), src.clone())
+                        };
+                        pair_rels
+                            .entry(pair)
+                            .or_default()
+                            .insert(rel_key.name.to_string());
+                    }
+                }
+            }
+        }
+        Some(ConstraintGraph {
+            acyclic_adj,
+            pair_rels,
+        })
     }
 
     /// [`Vault::validate_note`], with `held` the `(id, key)` pairs kept in the
-    /// database rather than in the note.
-    pub(crate) fn validate_note_with(
+    /// database rather than in the note and precomputed `constraints`.
+    pub(crate) fn validate_note_with_constraints(
         &self,
         note: &Note,
         ontology: &Ontology,
         held: &HashSet<(String, String)>,
+        constraints: Option<&ConstraintGraph>,
     ) -> Vec<Finding> {
         let mut found = Vec::new();
         let mut report = |code, line, message| {
@@ -467,7 +545,66 @@ impl Vault {
         for link in note.mentions() {
             self.check_link(link, None, ontology, &mut report);
         }
+
+        if let Some(constraints) = constraints {
+            self.check_graph_constraints(note, ontology, constraints, &mut report);
+        }
         found
+    }
+
+    /// Checks `acyclic` and `disjoint_with` constraints for the resolved
+    /// frontmatter relations stated on `note`.
+    fn check_graph_constraints(
+        &self,
+        note: &Note,
+        ontology: &Ontology,
+        constraints: &ConstraintGraph,
+        report: &mut impl FnMut(FindingCode, usize, String),
+    ) {
+        let mut reported_cycles: HashSet<(&str, String)> = HashSet::new();
+        let mut reported_disjoint: HashSet<(&str, String, String)> = HashSet::new();
+        for (rel_key, links) in note_relation_links(note, ontology) {
+            for link in links {
+                let Some(resolved) = self.resolve(&link) else {
+                    continue;
+                };
+                let (src, dst) = if rel_key.inverted {
+                    (&resolved.note.id, &note.id)
+                } else {
+                    (&note.id, &resolved.note.id)
+                };
+                if rel_key.relation.acyclic
+                    && reported_cycles.insert((rel_key.name, format!("{src}->{dst}")))
+                    && let Some(cycle) = constraints.cycle_through(rel_key.name, src, dst)
+                {
+                    let message =
+                        format!("`{}` forms a cycle: {}", rel_key.name, cycle.join(" -> "));
+                    report(FindingCode::RelCycle, link.line, message);
+                }
+                let pair = if src <= dst {
+                    (src.clone(), dst.clone())
+                } else {
+                    (dst.clone(), src.clone())
+                };
+                if let Some(rels) = constraints.pair_rels.get(&pair) {
+                    for other in rels {
+                        if ontology.are_disjoint(rel_key.name, other)
+                            && reported_disjoint.insert((
+                                rel_key.name,
+                                other.clone(),
+                                resolved.note.id.clone(),
+                            ))
+                        {
+                            let message = format!(
+                                "`{}` is disjoint with `{other}` on {}",
+                                rel_key.name, resolved.note.id
+                            );
+                            report(FindingCode::RelDisjoint, link.line, message);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Says who else claims this note's id, if anyone does.
@@ -675,6 +812,79 @@ fn is_copy_stem(stem: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Precomputed vault-wide adjacency/pair maps for `acyclic` and `disjoint_with`
+/// validation.
+pub(crate) struct ConstraintGraph {
+    acyclic_adj: HashMap<String, HashMap<String, BTreeSet<String>>>,
+    pair_rels: HashMap<(String, String), BTreeSet<String>>,
+}
+
+impl ConstraintGraph {
+    /// If the directed edge `src -> dst` in `rel` closes a cycle (including a
+    /// self-loop), returns the cycle's node ids from `src` back to `src`.
+    fn cycle_through(&self, rel: &str, src: &str, dst: &str) -> Option<Vec<String>> {
+        if src == dst {
+            return Some(vec![src.to_string(), src.to_string()]);
+        }
+        let adj = self.acyclic_adj.get(rel)?;
+        let mut queue = VecDeque::from([dst.to_string()]);
+        let mut parent: HashMap<String, String> = HashMap::new();
+        let mut seen = HashSet::from([dst.to_string()]);
+        while let Some(node) = queue.pop_front() {
+            let Some(nexts) = adj.get(&node) else {
+                continue;
+            };
+            for next in nexts {
+                if next == src {
+                    let mut path = vec![src.to_string()];
+                    let mut cursor = node.clone();
+                    let mut rev = vec![cursor.clone()];
+                    while let Some(prev) = parent.get(&cursor) {
+                        rev.push(prev.clone());
+                        cursor = prev.clone();
+                    }
+                    rev.reverse();
+                    path.extend(rev);
+                    path.push(src.to_string());
+                    return Some(path);
+                }
+                if seen.insert(next.clone()) {
+                    parent.insert(next.clone(), node.clone());
+                    queue.push_back(next.clone());
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Yields `(RelationKey, Vec<Link>)` for every valid ontology relation stated
+/// on `note`, whether via wikilinks (`note.relations`) or plain-ID adapters
+/// (`note.properties`).
+fn note_relation_links<'a>(
+    note: &'a Note,
+    ontology: &'a Ontology,
+) -> Vec<(RelationKey<'a>, Vec<Link>)> {
+    let mut out = Vec::new();
+    for entry in &note.relations {
+        if let Some(rel) = ontology.lookup(&entry.key)
+            && rel.relation.value_format != ValueFormat::Id
+        {
+            out.push((rel, entry.links.clone()));
+        }
+    }
+    for property in &note.properties {
+        if let Some(rel) = ontology.lookup(&property.key)
+            && rel.relation.value_format != ValueFormat::Wikilink
+            && let Some(links) =
+                extract_property_links(&property.value, property.line, rel.relation.value_format)
+        {
+            out.push((rel, links));
+        }
+    }
+    out
 }
 
 /// The names a file answers to: its stem and its path without the extension.

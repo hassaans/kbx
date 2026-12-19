@@ -13,9 +13,10 @@
             "type": "string",
             "enum": ["part_of", "depends_on", "implements", "supersedes", "contradicts", "example_of", "see_also", "none"]
           },
+          "direction": { "type": "string", "enum": ["src_to_dst", "dst_to_src"] },
           "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
         },
-        "required": ["cid", "rationale", "verdict", "rel", "confidence"],
+        "required": ["cid", "rationale", "verdict", "rel", "direction", "confidence"],
         "additionalProperties": false
       }
     }

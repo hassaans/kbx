@@ -184,6 +184,7 @@ mod tests {
                 cid: view.cid.clone(),
                 decision: crate::Decision::Reject,
                 rel: "none".to_string(),
+                direction: None,
                 confidence: 0.5,
                 rationale: "r".to_string(),
                 cost_usd: None,
