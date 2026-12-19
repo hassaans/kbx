@@ -716,6 +716,7 @@ fn generators_selects_by_name_and_refuses_unknown_names() {
             "common_neighbors",
             "adamic_adar",
             "two_hop_bridge",
+            "contradiction_pair",
             "qmd_knn",
             "type_pair_prior"
         ]

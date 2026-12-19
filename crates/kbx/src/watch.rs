@@ -110,6 +110,8 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
                 // Never on a timer: judging spends money on every save.
                 judge: suggest::Judge::None,
                 embed: Embed::Auto,
+                embed_minutes: None,
+                knn_limit: None,
                 stage: false,
                 budget: None,
                 batch: None,

@@ -10,6 +10,7 @@
 mod alias;
 mod builtin;
 mod cache;
+mod contradiction;
 mod embed;
 mod eval;
 mod knn;
@@ -31,16 +32,17 @@ use serde_json::Value;
 pub use alias::{AliasCooccur, MAX_PAIRS_PER_TERM};
 pub use builtin::{BuiltinSearch, SearchIndex, SyncError, Synced};
 pub use cache::{CachedSearch, SearchCache, vault_state};
+pub use contradiction::ContradictionPair;
 pub use embed::{
     BertEmbedder, EmbedError, Embedder, MODEL, MODEL_DIR_VAR, MODEL_URL_VAR, Model, ModelFile,
     Pooling, download,
 };
 pub use eval::{Evaluation, Score, evaluate, score};
 pub use kbx_core::cid;
-pub use knn::{MAX_SEARCHES, QmdKnn};
+pub use knn::{BUILTIN_MAX_SEARCHES, KNN_CURSOR_META, MAX_SEARCHES, QmdKnn};
 pub use pipeline::{
     Budget, EXCERPT_TOKENS, Proposal, Run, Share, UnknownGenerator, estimate_tokens, generators,
-    store, suggest,
+    generators_with_options, store, suggest,
 };
 pub use prior::TypePairPrior;
 pub use schema::SchemaGap;

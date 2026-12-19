@@ -103,9 +103,9 @@
       "141ef5b93e92f5b2d0f1db5f8189e1ca",
       "01KBX000000000000000000014",
       "01KBX000000000000000000015",
-      "[\"adamic_adar\",\"common_neighbors\"]",
-      "{\"adamic_adar\":{\"score\":1.4816821654140915,\"via\":[\"01KBX000000000000000000001\",\"01KBX000000000000000000020\"]},\"common_neighbors\":{\"score\":1.1,\"via\":[\"01KBX000000000000000000001\",\"01KBX000000000000000000020\"]}}",
-      0.8081178634287283,
+      "[\"adamic_adar\",\"common_neighbors\",\"contradiction_pair\"]",
+      "{\"adamic_adar\":{\"score\":1.4816821654140915,\"via\":[\"01KBX000000000000000000001\",\"01KBX000000000000000000020\"]},\"common_neighbors\":{\"score\":1.1,\"via\":[\"01KBX000000000000000000001\",\"01KBX000000000000000000020\"]},\"contradiction_pair\":{\"candidate_relations\":[\"supersedes\",\"contradicts\"],\"same_class\":\"Decision\",\"score\":0.48333333333333334,\"shared_mentions\":[\"01KBX000000000000000000001\",\"01KBX000000000000000000020\"],\"shared_terms\":[\"adopt\"],\"similarity\":0.333}}",
+      0.8706412562440864,
       "295f2e9ab661502ba229955af30ed881606aacecbc9ed278756266e286a923c5",
       "3e1556334a34413126c19977313eb626dabe4cfc0ee9ac8b90a32f82fd15c5ca"
     ],
@@ -2146,6 +2146,22 @@
       "verdict": "accept"
     },
     {
+      "cid": "141ef5b93e92f5b2d0f1db5f8189e1ca",
+      "dst": "01KBX000000000000000000015",
+      "dst_title": "Adopt SAML",
+      "generators": [
+        "adamic_adar",
+        "common_neighbors",
+        "contradiction_pair"
+      ],
+      "rationale": "Related.",
+      "rel": "see_also",
+      "score": 0.8706412562440864,
+      "src": "01KBX000000000000000000014",
+      "src_title": "Adopt OAuth",
+      "verdict": "accept"
+    },
+    {
       "cid": "46b418a7af2111c2c44998a73dcd0133",
       "dst": "01KBX000000000000000000008",
       "dst_title": "Deploy a service",
@@ -2253,21 +2269,6 @@
       "score": 0.8296199705351534,
       "src": "01KBX000000000000000000009",
       "src_title": "Rotate signing keys",
-      "verdict": "accept"
-    },
-    {
-      "cid": "141ef5b93e92f5b2d0f1db5f8189e1ca",
-      "dst": "01KBX000000000000000000015",
-      "dst_title": "Adopt SAML",
-      "generators": [
-        "adamic_adar",
-        "common_neighbors"
-      ],
-      "rationale": "Related.",
-      "rel": "see_also",
-      "score": 0.8081178634287283,
-      "src": "01KBX000000000000000000014",
-      "src_title": "Adopt OAuth",
       "verdict": "accept"
     },
     {
