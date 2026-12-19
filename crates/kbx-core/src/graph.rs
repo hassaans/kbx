@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS candidates (cid TEXT PRIMARY KEY, src TEXT, dst TEXT,
     src_section TEXT, dst_section TEXT);
 CREATE TABLE IF NOT EXISTS verdicts (cid TEXT, backend TEXT, model TEXT, prompt_hash TEXT, verdict TEXT,
     rel TEXT, confidence REAL, rationale TEXT, cost_usd REAL, cached_tokens INTEGER,
-    created_at INTEGER, direction TEXT, PRIMARY KEY(cid, backend, model, prompt_hash));
+    created_at INTEGER, direction TEXT, pair_hash TEXT, PRIMARY KEY(cid, backend, model, prompt_hash));
 CREATE TABLE IF NOT EXISTS reviews (src TEXT, dst TEXT, rel TEXT,
     decision TEXT CHECK(decision IN ('accept','reject','defer')),
     reason TEXT, strikes INTEGER DEFAULT 0, decided_at INTEGER, PRIMARY KEY(src, dst, rel));
@@ -127,6 +127,7 @@ impl Graph {
         add_kbx_origin(&conn)?;
         add_held_column(&conn)?;
         add_verdict_direction_column(&conn)?;
+        add_verdict_pair_hash_column(&conn)?;
         Ok(Graph { conn })
     }
 
@@ -319,6 +320,22 @@ pub(crate) fn has_verdict_direction(conn: &Connection) -> rusqlite::Result<bool>
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     let columns = rows.collect::<rusqlite::Result<HashSet<String>>>()?;
     Ok(columns.contains("direction"))
+}
+
+/// Upgrades `verdicts` from before `pair_hash` (scoped verdict-cache preservation).
+fn add_verdict_pair_hash_column(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_verdict_pair_hash(conn)? {
+        conn.execute_batch("ALTER TABLE verdicts ADD COLUMN pair_hash TEXT")?;
+    }
+    Ok(())
+}
+
+/// Whether `verdicts` has the `pair_hash` column.
+pub fn has_verdict_pair_hash(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare("SELECT name FROM pragma_table_info('verdicts')")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let columns = rows.collect::<rusqlite::Result<HashSet<String>>>()?;
+    Ok(columns.contains("pair_hash"))
 }
 
 fn candidate_columns(conn: &Connection) -> rusqlite::Result<HashSet<String>> {

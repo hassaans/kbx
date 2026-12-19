@@ -196,6 +196,38 @@ impl Judge for CodexCli {
             .map_err(|reason| JudgeError::Malformed(ID, reason).billed(spend.cost_usd))
     }
 
+    async fn complete_json(
+        &self,
+        system: &str,
+        user: &str,
+        schema: &str,
+    ) -> Result<Value, JudgeError> {
+        let program = find_on_path(PROGRAM)
+            .ok_or_else(|| JudgeError::Failed(ID, format!("{PROGRAM} is not on PATH")))?;
+        let workspace = Workspace::new(system, schema)
+            .map_err(|error| JudgeError::Failed(ID, error.to_string()))?;
+        let input = format!("{system}\n\n{user}");
+        let args = self.args(&workspace);
+        let finished = run(
+            &program,
+            args,
+            &workspace.cwd(),
+            input.as_bytes(),
+            BATCH_TIMEOUT,
+        )
+        .await
+        .map_err(|error| match error {
+            RunError::TimedOut => JudgeError::TimedOut(ID),
+            RunError::Spawn(error) => JudgeError::Failed(ID, error.to_string()),
+        })?;
+        let turn = read_turn(&finished).inspect_err(|error| {
+            if matches!(error, JudgeError::NotLoggedIn(_)) {
+                self.cache.forget(ID);
+            }
+        })?;
+        answer_of(turn)
+    }
+
     fn quote(&self, batch: &[CandidateView], ctx: &JudgeContext) -> f64 {
         quote(&self.rates, batch, ctx)
     }

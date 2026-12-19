@@ -24,6 +24,7 @@ mod llama_server;
 mod ollama;
 mod process;
 mod prompt;
+mod propose;
 mod route;
 mod run;
 mod verdict;
@@ -39,7 +40,8 @@ pub use claude::ClaudeCli;
 pub use codex::CodexCli;
 pub use llama_server::LlamaServer;
 pub use ollama::Ollama;
-pub use prompt::{JudgeContext, SCHEMA, SYSTEM_PROMPT, prompt_hash};
+pub use prompt::{JudgeContext, SCHEMA, SYSTEM_PROMPT, pair_prompt_hash, prompt_hash};
+pub use propose::propose_ontology;
 pub use route::{Assignment, Routes, route};
 pub use run::{
     Plan, Selection, Tally, backend, backend_with_model, backends, first_ready, judge_all, pending,
@@ -64,6 +66,19 @@ pub trait Judge: Send + Sync {
         batch: &[CandidateView],
         ctx: &JudgeContext,
     ) -> Result<Vec<Verdict>, JudgeError>;
+    /// Runs one schema-constrained JSON completion (used by `kbx ontology infer
+    /// --propose` over compact schema stats, never note bodies).
+    async fn complete_json(
+        &self,
+        _system: &str,
+        _user: &str,
+        _schema: &str,
+    ) -> Result<serde_json::Value, JudgeError> {
+        Err(JudgeError::Failed(
+            self.id(),
+            "structured JSON synthesis is not supported by this backend".to_string(),
+        ))
+    }
     /// What a call on `batch` should cost, in USD, for a budget to go by until
     /// a call has been priced. A local backend costs nothing.
     fn quote(&self, _batch: &[CandidateView], _ctx: &JudgeContext) -> f64 {

@@ -137,6 +137,55 @@ impl Judge for LlamaServer {
         }
         read_reply(ID, &choice.message.content, batch, ctx)
     }
+
+    async fn complete_json(
+        &self,
+        system: &str,
+        user: &str,
+        schema_str: &str,
+    ) -> Result<serde_json::Value, JudgeError> {
+        warn_if_remote(ID, &self.host);
+        let format = serde_json::value::RawValue::from_string(schema_str.to_string())
+            .map_err(|_| JudgeError::Malformed(ID, "invalid JSON schema".to_string()))?;
+        let request = Request {
+            model: &self.model,
+            messages: [
+                crate::http::Message {
+                    role: "system",
+                    content: system,
+                },
+                crate::http::Message {
+                    role: "user",
+                    content: user,
+                },
+            ],
+            response_format: ResponseFormat {
+                r#type: "json_schema",
+                json_schema: JsonSchema {
+                    name: "ontology_proposal",
+                    strict: true,
+                    schema: &format,
+                },
+            },
+            temperature: 0,
+            stream: false,
+            chat_template_kwargs: TemplateOptions {
+                enable_thinking: false,
+            },
+        };
+        let url = format!("{}/v1/chat/completions", self.host);
+        let text = post(ID, &url, &request).await?;
+        let response: Option<Response> = serde_json::from_str(&text).ok();
+        let choice = response.and_then(|response| response.choices.into_iter().next());
+        let Some(choice) = choice else {
+            return Err(JudgeError::Malformed(
+                ID,
+                "not a chat completion".to_string(),
+            ));
+        };
+        serde_json::from_str(&choice.message.content)
+            .map_err(|_| JudgeError::Malformed(ID, "reply is not valid JSON".to_string()))
+    }
 }
 
 #[cfg(test)]

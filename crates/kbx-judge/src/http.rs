@@ -29,8 +29,8 @@ const FREE: Spend = Spend {
 /// One turn of a chat, in the form both servers take.
 #[derive(Serialize)]
 pub(crate) struct Message<'a> {
-    role: &'static str,
-    content: &'a str,
+    pub(crate) role: &'static str,
+    pub(crate) content: &'a str,
 }
 
 /// The stable prefix, then the batch.

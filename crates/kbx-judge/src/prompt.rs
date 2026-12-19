@@ -16,6 +16,9 @@ pub const SCHEMA: &str = include_str!("../assets/judge.schema.json");
 pub struct JudgeContext {
     /// The ontology the verdicts are checked against.
     pub ontology: Ontology,
+    /// The base prompt template (before ontology rendering), kept for scoped
+    /// per-pair cache hashes.
+    base_prompt: String,
     /// The stable prefix: [`SYSTEM_PROMPT`] byte for byte, then the ontology.
     /// The same across calls, so the provider's prefix cache can serve it.
     pub system: String,
@@ -37,8 +40,16 @@ impl JudgeContext {
             system: format!("{prompt}\n{}", render_ontology(&ontology)),
             schema: schema_for(&ontology.judge.vocabulary),
             prompt_hash: prompt_hash(prompt, yaml.as_bytes()),
+            base_prompt: prompt.to_string(),
             ontology,
         }
+    }
+
+    /// Scoped verdict-cache hash covering the base prompt, [`SCHEMA`], and only
+    /// the ontology classes and relations relevant to judging a pair with
+    /// classes `(src_class, dst_class)`.
+    pub fn pair_hash(&self, src_class: &str, dst_class: &str) -> String {
+        pair_prompt_hash(&self.base_prompt, &self.ontology, src_class, dst_class)
     }
 }
 
@@ -49,6 +60,23 @@ pub fn prompt_hash(prompt: &str, ontology: &[u8]) -> String {
     hasher.update(prompt);
     hasher.update(SCHEMA);
     hasher.update(ontology);
+    let digest = hasher.finalize();
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Scoped verdict-cache hash for one pair's `(src_class, dst_class)` context:
+/// editing an unrelated class or relation in `ontology.yaml` keeps this hash
+/// unchanged so cached verdicts for unaffected pairs are preserved.
+pub fn pair_prompt_hash(
+    prompt: &str,
+    ontology: &Ontology,
+    src_class: &str,
+    dst_class: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(prompt);
+    hasher.update(SCHEMA);
+    hasher.update(ontology.pair_context_signature(src_class, dst_class));
     let digest = hasher.finalize();
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -256,5 +284,55 @@ judge:
         let tweaked = base.replace("SaaS market trend", "General market note");
         let ctx2 = context(&tweaked);
         assert_ne!(ctx.prompt_hash, ctx2.prompt_hash);
+    }
+
+    #[test]
+    fn pair_hash_changes_with_base_prompt_and_affected_types_but_not_unrelated_edits() {
+        let ctx = context(EXAMPLE_ONTOLOGY);
+        let other_prompt = JudgeContext::with_prompt(
+            "different prompt",
+            Ontology::parse(EXAMPLE_ONTOLOGY).unwrap(),
+            EXAMPLE_ONTOLOGY,
+        );
+        assert_ne!(
+            ctx.pair_hash("Concept", "Procedure"),
+            other_prompt.pair_hash("Concept", "Procedure"),
+            "changing the system prompt must invalidate every pair_hash"
+        );
+
+        let with_unrelated = format!(
+            "{EXAMPLE_ONTOLOGY}\n"
+        )
+        .replace(
+            "  Entity:    {description: \"A named thing (person, system, repo, vendor).\"}\n",
+            "  Entity:    {description: \"A named thing (person, system, repo, vendor).\"}\n  Invoice:   {description: \"A billing record.\"}\n",
+        )
+        .replace(
+            "  see_also:\n",
+            "  billed_to:\n    inverse: bills\n    domain: [Invoice]\n    range: [Entity]\n    weight: 0.4\n  see_also:\n",
+        );
+        let ctx_unrelated = context(&with_unrelated);
+        assert_ne!(ctx.prompt_hash, ctx_unrelated.prompt_hash);
+        assert_eq!(
+            ctx.pair_hash("Concept", "Procedure"),
+            ctx_unrelated.pair_hash("Concept", "Procedure"),
+            "adding an unrelated class and relation must preserve unaffected pair hashes"
+        );
+
+        let with_concept_edit = EXAMPLE_ONTOLOGY.replace(
+            "A definable idea or term.",
+            "A domain-specific idea or term.",
+        );
+        let ctx_affected = context(&with_concept_edit);
+        assert_ne!(
+            ctx.pair_hash("Concept", "Procedure"),
+            ctx_affected.pair_hash("Concept", "Procedure"),
+            "editing an endpoint class must invalidate affected pair hashes"
+        );
+        assert_eq!(
+            ctx.pair_hash("Procedure", "Decision"),
+            ctx_affected.pair_hash("Procedure", "Decision"),
+            "editing Concept must not invalidate a Procedure-Decision pair whose relations do not depend on Concept"
+        );
     }
 }

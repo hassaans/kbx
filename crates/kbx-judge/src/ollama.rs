@@ -169,6 +169,43 @@ impl Judge for Ollama {
         }
         read_reply(ID, &response.message.content, batch, ctx)
     }
+
+    async fn complete_json(
+        &self,
+        system: &str,
+        user: &str,
+        schema_str: &str,
+    ) -> Result<serde_json::Value, JudgeError> {
+        warn_if_remote(ID, &self.host);
+        let format = serde_json::value::RawValue::from_string(schema_str.to_string())
+            .map_err(|_| JudgeError::Malformed(ID, "invalid JSON schema".to_string()))?;
+        let request = Request {
+            model: &self.model,
+            messages: [
+                crate::http::Message {
+                    role: "system",
+                    content: system,
+                },
+                crate::http::Message {
+                    role: "user",
+                    content: user,
+                },
+            ],
+            format: &format,
+            think: false,
+            stream: false,
+            keep_alive: "10m",
+            options: Options {
+                temperature: 0,
+                num_ctx: context_size(system, user, 16),
+            },
+        };
+        let text = post(ID, &format!("{}/api/chat", self.host), &request).await?;
+        let response: Response = serde_json::from_str(&text)
+            .map_err(|_| JudgeError::Malformed(ID, "not a chat response".to_string()))?;
+        serde_json::from_str(&response.message.content)
+            .map_err(|_| JudgeError::Malformed(ID, "reply is not valid JSON".to_string()))
+    }
 }
 
 #[cfg(test)]

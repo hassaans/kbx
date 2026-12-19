@@ -284,6 +284,13 @@ impl Ontology {
         Ok(ontology)
     }
 
+    /// Serializes this ontology to YAML and re-validates it via [`Ontology::parse`].
+    pub fn to_yaml(&self) -> Result<String, OntologyError> {
+        let yaml = serde_yaml::to_string(self)?;
+        let _ = Ontology::parse(&yaml)?;
+        Ok(yaml)
+    }
+
     /// Resolves a note's raw `type` string to its canonical class name in the
     /// ontology: exact match first, then exact alias, then case-insensitive
     /// class name, then case-insensitive alias.
@@ -451,6 +458,75 @@ impl Ontology {
         self.relations
             .values()
             .any(|r| r.acyclic || !r.disjoint_with.is_empty())
+    }
+
+    /// Canonical signature of the ontology rules that govern judging a pair of
+    /// notes with classes `(src_class, dst_class)`. Editing an unrelated class
+    /// or a relation that does not admit `(src_class, dst_class)` leaves this
+    /// signature unchanged so cached verdicts for unaffected pairs survive.
+    pub fn pair_context_signature(&self, src_class: &str, dst_class: &str) -> String {
+        let mut lines = Vec::new();
+        let mut class_chain: Vec<&str> = Vec::new();
+        for raw in [src_class, dst_class] {
+            let ancestors = self.ancestors(raw);
+            if ancestors.is_empty() {
+                class_chain.push(raw);
+            } else {
+                class_chain.extend(ancestors);
+            }
+        }
+        class_chain.sort_unstable();
+        class_chain.dedup();
+        for name in class_chain {
+            if let Some(class) = self.classes.get(name) {
+                let mut aliases = class.aliases.clone();
+                aliases.sort();
+                lines.push(format!(
+                    "C:{name}|ext={}|aliases={}|desc={}",
+                    class.extends.as_deref().unwrap_or(""),
+                    aliases.join(","),
+                    class.description
+                ));
+            } else {
+                lines.push(format!("C:{name}|unknown"));
+            }
+        }
+        let mut vocab: Vec<&str> = self.judge.vocabulary.iter().map(String::as_str).collect();
+        vocab.sort_unstable();
+        vocab.dedup();
+        for word in vocab {
+            if word == NONE {
+                lines.push("R:none".to_string());
+                continue;
+            }
+            if self.orient(word, src_class, dst_class).is_none() {
+                continue;
+            }
+            let Some(rel) = self.relations.get(word) else {
+                continue;
+            };
+            let dir = match self.effective_direction(word) {
+                Direction::FromSchema => "from_schema",
+                Direction::FromModel => "from_model",
+            };
+            let mut disjoint = rel.disjoint_with.clone();
+            disjoint.sort();
+            let examples = match &rel.examples {
+                Some(ex) => format!("yes=[{}]|no=[{}]", ex.yes.join(";"), ex.no.join(";")),
+                None => String::new(),
+            };
+            lines.push(format!(
+                "R:{word}|inv={}|dom={}|rng={}|dir={dir}|acyclic={}|sym={}|disjoint={}|desc={}|ex={examples}",
+                rel.inverse,
+                rel.domain.join(","),
+                rel.range.join(","),
+                rel.acyclic,
+                rel.symmetric,
+                disjoint.join(","),
+                rel.description.as_deref().unwrap_or(""),
+            ));
+        }
+        lines.join("\n")
     }
 
     /// Which way `rel` runs between a note of class `a` and one of class `b`,

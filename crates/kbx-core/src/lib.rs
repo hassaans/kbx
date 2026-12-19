@@ -24,6 +24,7 @@ mod link;
 mod lint;
 mod note;
 mod ontology;
+mod ontology_ops;
 mod path;
 mod review;
 mod section;
@@ -39,7 +40,7 @@ pub use exclude::{DEFAULT_EXCLUDE, ExcludeError, Excluded, Exclusions, MAX_MASK,
 pub use export::{
     DEFAULT_NAMESPACE, EdgeRow, ImportError, NOTE_NAMESPACE, Review, parse_reviews, turtle,
 };
-pub use graph::{Graph, GraphStats, Neighbor, Node};
+pub use graph::{Graph, GraphStats, Neighbor, Node, has_verdict_pair_hash};
 pub use index::{
     DuplicateId, EmptiedFolder, GitignoreCounts, IndexError, IndexOptions, IndexReport, IndexState,
     LeftOut, MENTIONS, count_note_files, emptied_folder, emptied_folders, excluded_notes,
@@ -55,6 +56,11 @@ pub use note::{
 pub use ontology::{
     ANY, Class, Direction, Judge, NONE, Ontology, OntologyError, Orientation, Relation,
     RelationExamples, RelationKey, ValueFormat, VerdictDirection,
+};
+pub use ontology_ops::{
+    CycleViolation, DisjointViolation, InferredOntology, KeyProfile, OntologyDiff, OntologyHealth,
+    RelationReviewStat, RelationUsage, StaleDependency, TypeProfile, UntypedHub,
+    VaultSchemaSummary, diff_ontologies, infer_ontology, ontology_health,
 };
 pub use path::{canonical_path, find_on_path};
 pub use review::{

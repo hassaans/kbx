@@ -5,6 +5,7 @@ mod embedding;
 mod emptied;
 mod export;
 mod hook;
+mod ontology_cmd;
 mod qmd;
 mod review;
 mod suggest;
@@ -346,6 +347,11 @@ enum Command {
         #[arg(long)]
         fix: bool,
     },
+    /// Infer, inspect health, and diff ontology schemas.
+    Ontology {
+        #[command(subcommand)]
+        command: ontology_cmd::OntologyCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -523,6 +529,7 @@ fn main() -> ExitCode {
             what: ImportWhat::Reviews { file, .. },
         } => export::import_reviews(file.as_deref()),
         Command::Doctor { fix } => doctor::run(fix),
+        Command::Ontology { command } => ontology_cmd::run(command),
     };
     match result {
         Ok(code) => code,
