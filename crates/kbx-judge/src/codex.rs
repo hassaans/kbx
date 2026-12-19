@@ -215,13 +215,16 @@ impl Judge for CodexCli {
                 RunError::TimedOut => JudgeError::TimedOut(ID),
                 RunError::Spawn(error) => JudgeError::Failed(ID, error.to_string()),
             })?;
-        let turn = read_turn(&finished).inspect_err(|error| {
+        let turn = events(&finished.stdout);
+        let cost_usd = priced(&turn, &self.rates);
+        let turn = validate_turn(&finished, turn).map_err(|error| {
             if matches!(error, JudgeError::NotLoggedIn(_)) {
                 self.cache.forget(ID);
             }
+            error.billed(cost_usd)
         })?;
         let spend = Spend {
-            cost_usd: priced(&turn, &self.rates),
+            cost_usd,
             cached_tokens: turn.cached_tokens,
         };
         let answer = answer_of(turn).map_err(|error| error.billed(spend.cost_usd))?;
@@ -253,12 +256,15 @@ impl Judge for CodexCli {
             RunError::TimedOut => JudgeError::TimedOut(ID),
             RunError::Spawn(error) => JudgeError::Failed(ID, error.to_string()),
         })?;
-        let turn = read_turn(&finished).inspect_err(|error| {
+        let turn = events(&finished.stdout);
+        let cost_usd = priced(&turn, &self.rates);
+        let turn = validate_turn(&finished, turn).map_err(|error| {
             if matches!(error, JudgeError::NotLoggedIn(_)) {
                 self.cache.forget(ID);
             }
+            error.billed(cost_usd)
         })?;
-        answer_of(turn)
+        answer_of(turn).map_err(|error| error.billed(cost_usd))
     }
 
     fn quote(&self, batch: &[CandidateView], ctx: &JudgeContext) -> f64 {
@@ -331,8 +337,7 @@ fn events(stdout: &str) -> Turn {
     turn
 }
 
-fn read_turn(finished: &Finished) -> Result<Turn, JudgeError> {
-    let turn = events(&finished.stdout);
+fn validate_turn(finished: &Finished, turn: Turn) -> Result<Turn, JudgeError> {
     if finished.success && turn.failure.is_none() {
         return Ok(turn);
     }
@@ -345,6 +350,10 @@ fn read_turn(finished: &Finished) -> Result<Turn, JudgeError> {
         .as_deref()
         .map_or(STDERR_ONLY.to_string(), brief);
     Err(JudgeError::Failed(ID, message))
+}
+
+fn read_turn(finished: &Finished) -> Result<Turn, JudgeError> {
+    validate_turn(finished, events(&finished.stdout))
 }
 
 fn answer_of(turn: Turn) -> Result<Value, JudgeError> {

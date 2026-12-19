@@ -110,9 +110,10 @@ impl AgyCli {
 
     /// Adds a probe's cost to what's been spent, and reads its result.
     fn charge_probe(&self, finished: &Finished) -> Result<Value, JudgeError> {
-        let cost = priced(&events(&finished.stdout), self.rates).unwrap_or(0.0);
+        let turn = events(&finished.stdout);
+        let cost = priced(&turn, self.rates).unwrap_or(0.0);
         *self.probes_usd.lock().expect("never poisoned") += cost;
-        read_turn(finished).and_then(answer_of)
+        validate_turn(finished, turn).and_then(answer_of)
     }
 
     async fn probe(&self, program: &Path, workspace: &Workspace) -> Availability {
@@ -186,13 +187,16 @@ impl Judge for AgyCli {
                 RunError::TimedOut => JudgeError::TimedOut(ID),
                 RunError::Spawn(error) => JudgeError::Failed(ID, error.to_string()),
             })?;
-        let turn = read_turn(&finished).inspect_err(|error| {
+        let turn = events(&finished.stdout);
+        let cost_usd = priced(&turn, self.rates);
+        let turn = validate_turn(&finished, turn).map_err(|error| {
             if matches!(error, JudgeError::NotLoggedIn(_)) {
                 self.cache.forget(ID);
             }
+            error.billed(cost_usd)
         })?;
         let spend = Spend {
-            cost_usd: priced(&turn, self.rates),
+            cost_usd,
             cached_tokens: turn.cached_tokens,
         };
         let answer = answer_of(turn).map_err(|error| error.billed(spend.cost_usd))?;
@@ -218,12 +222,15 @@ impl Judge for AgyCli {
                 RunError::TimedOut => JudgeError::TimedOut(ID),
                 RunError::Spawn(error) => JudgeError::Failed(ID, error.to_string()),
             })?;
-        let turn = read_turn(&finished).inspect_err(|error| {
+        let turn = events(&finished.stdout);
+        let cost_usd = priced(&turn, self.rates);
+        let turn = validate_turn(&finished, turn).map_err(|error| {
             if matches!(error, JudgeError::NotLoggedIn(_)) {
                 self.cache.forget(ID);
             }
+            error.billed(cost_usd)
         })?;
-        answer_of(turn)
+        answer_of(turn).map_err(|error| error.billed(cost_usd))
     }
 
     fn quote(&self, batch: &[CandidateView], ctx: &JudgeContext) -> f64 {
@@ -309,8 +316,7 @@ fn events(stdout: &str) -> Turn {
     turn
 }
 
-fn read_turn(finished: &Finished) -> Result<Turn, JudgeError> {
-    let turn = events(&finished.stdout);
+fn validate_turn(finished: &Finished, turn: Turn) -> Result<Turn, JudgeError> {
     let ok_status = turn.status.as_deref() == Some("SUCCESS");
     if finished.success && ok_status && turn.failure.is_none() {
         return Ok(turn);
@@ -332,6 +338,11 @@ fn read_turn(finished: &Finished) -> Result<Turn, JudgeError> {
         ));
     }
     Err(JudgeError::Failed(ID, STDERR_ONLY.to_string()))
+}
+
+#[cfg(test)]
+fn read_turn(finished: &Finished) -> Result<Turn, JudgeError> {
+    validate_turn(finished, events(&finished.stdout))
 }
 
 fn answer_of(turn: Turn) -> Result<Value, JudgeError> {

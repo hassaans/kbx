@@ -11,7 +11,7 @@ use kbx_core::{
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::batch::{pin, pinned_away};
+use crate::batch::{pinned_away, pinned_to};
 use crate::{Judge, JudgeError};
 
 const CLASSIFY_BATCH: usize = 20;
@@ -133,7 +133,7 @@ pub async fn confirm_type_proposals(
             continue;
         }
         if pinned_only {
-            if pin(path, overrides) != Some(judge.id().as_str()) {
+            if !pinned_to(path, overrides, judge.id()) {
                 continue;
             }
         } else if pinned_away(path, overrides, judge.id()) {

@@ -550,7 +550,12 @@ fn judge(
             .await?;
             // A backend that was never installed is no surprise, and `auto` is the
             // default, unless a folder is waiting for it.
-            let pinned_to = |id: JudgeId| config.overrides.values().any(|name| name == id.as_str());
+            let pinned_to = |id: JudgeId| {
+                config
+                    .overrides
+                    .values()
+                    .any(|name| JudgeId::parse(name) == Some(id))
+            };
             let worth_saying =
                 |p: &&(JudgeId, Availability)| p.1 != Availability::NotInstalled || pinned_to(p.0);
             for (id, availability) in routes.passed_over.iter().filter(worth_saying) {

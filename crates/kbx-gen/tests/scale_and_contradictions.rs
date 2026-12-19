@@ -144,7 +144,7 @@ fn builtin_knn_searches_beyond_100_and_rotates_across_consecutive_runs() {
 }
 
 struct SlowFakeEmbedder {
-    delay: Duration,
+    sleep_past: Arc<Mutex<Option<Instant>>>,
     batches: Arc<Mutex<usize>>,
 }
 
@@ -155,7 +155,11 @@ impl Embedder for SlowFakeEmbedder {
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
         *self.batches.lock().unwrap() += 1;
-        thread::sleep(self.delay);
+        if let Some(deadline) = *self.sleep_past.lock().unwrap() {
+            let wait =
+                deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(25);
+            thread::sleep(wait);
+        }
         Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
     }
 
@@ -188,18 +192,23 @@ fn sync_with_deadline_commits_completed_batches_and_resumes_cleanly() {
         .unwrap();
 
     let batches = Arc::new(Mutex::new(0usize));
+    let sleep_past = Arc::new(Mutex::new(None));
     let embedder = SlowFakeEmbedder {
-        delay: Duration::from_millis(120),
+        sleep_past: Arc::clone(&sleep_past),
         batches: Arc::clone(&batches),
     };
 
-    // Run 1: 40ms cap (< 120ms per batch) -> commits batch 1 (64 sections), stops before batch 2!
+    // Run 1: generous pre-embed window (800ms) so slow CI SQLite I/O never
+    // expires before batch 1 starts, while the fake embedder sleeps just past
+    // the deadline -> commits batch 1 (64 sections), stops before batch 2!
+    let deadline1 = Instant::now() + Duration::from_millis(800);
+    *sleep_past.lock().unwrap() = Some(deadline1);
     let r1 = index
         .sync_with_deadline(
             &graph,
             dir.path(),
             Some(&embedder),
-            Some(Instant::now() + Duration::from_millis(40)),
+            Some(deadline1),
             &mut |_, _| {},
         )
         .unwrap();
@@ -212,12 +221,14 @@ fn sync_with_deadline_commits_completed_batches_and_resumes_cleanly() {
     drop(index);
     let index2 = SearchIndex::open(&idx_path).unwrap();
     assert_eq!(index2.vectors("fake-embed-v1").unwrap(), (64, 150));
+    let deadline2 = Instant::now() + Duration::from_millis(800);
+    *sleep_past.lock().unwrap() = Some(deadline2);
     let r2 = index2
         .sync_with_deadline(
             &graph,
             dir.path(),
             Some(&embedder),
-            Some(Instant::now() + Duration::from_millis(40)),
+            Some(deadline2),
             &mut |_, _| {},
         )
         .unwrap();
@@ -226,6 +237,7 @@ fn sync_with_deadline_commits_completed_batches_and_resumes_cleanly() {
     assert_eq!(*batches.lock().unwrap(), 2);
 
     // Run 3: finish remaining 22 sections with no deadline.
+    *sleep_past.lock().unwrap() = None;
     let r3 = index2
         .sync_with_deadline(&graph, dir.path(), Some(&embedder), None, &mut |_, _| {})
         .unwrap();

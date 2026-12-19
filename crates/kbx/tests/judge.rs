@@ -1997,4 +1997,84 @@ mod agy {
         let yaml = fs::read_to_string(&out_path).unwrap();
         assert!(yaml.contains("Refined concept description."), "{yaml}");
     }
+
+    #[test]
+    fn agy_failed_turn_with_usage_counts_against_budget() {
+        let vault = indexed();
+        logged_in_agy(&vault.path);
+        let cfg_path = vault.root().join(".kbx/kbx.toml");
+        let cfg = fs::read_to_string(&cfg_path).unwrap().replace(
+            r#"agy    = { model = "gemini-helium-medium" }"#,
+            r#"agy    = { model = "gemini-helium-medium", rates = { input = 1.0, cached_input = 0.1, output = 5.0 } }"#,
+        );
+        fs::write(&cfg_path, cfg).unwrap();
+
+        let failed_with_usage = json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "c-fail",
+                "status": "ERROR",
+                "response": "",
+                "error": "transient backend failure",
+                "usage": {
+                    "input_tokens": 500000,
+                    "output_tokens": 0,
+                    "cache_read_tokens": 0
+                }
+            }
+        });
+        answer(
+            &vault.path,
+            "agy-batch",
+            1,
+            &format!("{failed_with_usage}\n"),
+        );
+
+        let mut args = vec!["suggest", "--judge", "agy-cli", "--budget-usd", "0.40"];
+        args.extend(NARROW);
+        let output = vault.kbx(&args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let out = stdout(&output);
+        assert!(out.contains("budget reached"), "{out}");
+        // 1 probe + 1 failed batch; the $0.50 billed on the failed turn must
+        // stop half-size retries from running under the $0.40 cap.
+        assert_eq!(calls(&vault.path, "agy").len(), 2, "{out}");
+    }
+
+    #[test]
+    fn agy_alias_in_folder_overrides_routes_to_agy_cli() {
+        let vault = indexed();
+        logged_in_agy(&vault.path);
+        logged_in_claude(&vault.path);
+        let cfg_path = vault.root().join(".kbx/kbx.toml");
+        let cfg = fs::read_to_string(&cfg_path).unwrap().replace(
+            r#"order = ["agy-cli", "claude-cli", "codex-cli", "ollama", "llama-server"]"#,
+            r#"order = ["claude-cli", "agy-cli", "codex-cli", "ollama", "llama-server"]"#,
+        );
+        fs::write(&cfg_path, cfg).unwrap();
+        pin(&vault, "operations", "agy");
+
+        let verdicts = answers(&vault);
+        answer(&vault.path, "agy-batch", 0, &agy_events(&verdicts, 0));
+
+        let output = suggest(&vault, "auto");
+        assert!(output.status.success(), "{}", stderr(&output));
+        let err = stderr(&output);
+        assert!(
+            err.contains("kept from claude-cli by judge.overrides"),
+            "{err}"
+        );
+        let out = stdout(&output);
+        assert!(
+            out.contains("judged by agy-cli (gemini-helium-medium)"),
+            "{out}"
+        );
+        let (count, backend): (i64, String) = database(&vault)
+            .query_row("SELECT COUNT(*), MIN(backend) FROM verdicts", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(count as usize, verdicts.len());
+        assert_eq!(backend, "agy-cli");
+    }
 }

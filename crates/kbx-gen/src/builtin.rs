@@ -170,12 +170,13 @@ impl SearchIndex {
         };
         if let Some(embedder) = embedder {
             if self.stored_model()?.as_deref() != Some(embedder.id()) {
-                self.connection
-                    .execute("UPDATE texts SET vector = NULL", [])?;
-                self.connection.execute(
+                let transaction = self.connection.unchecked_transaction()?;
+                transaction.execute("UPDATE texts SET vector = NULL", [])?;
+                transaction.execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES ('model', ?)",
                     [embedder.id()],
                 )?;
+                transaction.commit()?;
             }
             synced.embedded = self.embed_missing(embedder, deadline, progress)?;
         }
