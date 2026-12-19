@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kbx_core::{Graph, JUDGE_ERROR, NONE, VerdictDirection};
+use kbx_core::{Graph, JUDGE_ERROR, NONE, VerdictDirection, has_verdict_pair_hash};
 use rusqlite::{Transaction, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::Value;
@@ -148,16 +148,28 @@ pub(crate) fn store(
     backend: JudgeId,
     model: &str,
     prompt_hash: &str,
+    batch: &[CandidateView],
+    ctx: &JudgeContext,
     verdicts: &[Verdict],
 ) -> rusqlite::Result<()> {
+    let pair_hashes: HashMap<&str, String> = batch
+        .iter()
+        .map(|view| {
+            (
+                view.cid.as_str(),
+                ctx.pair_hash(&view.src.class, &view.dst.class),
+            )
+        })
+        .collect();
     let connection = g.connection();
     let tx = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
     let now = now();
     for verdict in verdicts {
+        let pair_hash = pair_hashes.get(verdict.cid.as_str()).map(String::as_str);
         tx.execute(
             "INSERT OR REPLACE INTO verdicts (cid, backend, model, prompt_hash, verdict, rel,
-                 confidence, rationale, cost_usd, cached_tokens, created_at, direction)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 confidence, rationale, cost_usd, cached_tokens, created_at, direction, pair_hash)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 verdict.cid,
                 backend.as_str(),
@@ -171,55 +183,138 @@ pub(crate) fn store(
                 verdict.cached_tokens,
                 now,
                 verdict.direction.map(VerdictDirection::as_str),
+                pair_hash,
             ],
         )?;
     }
     tx.commit()
 }
 
-/// The pairs that already have an answer under this exact key. A failed batch's
-/// rows don't count, so the next run tries those pairs again.
-pub(crate) fn judged(
+/// The pairs in `views` that already have a non-error verdict under `(backend,
+/// model)` matching either the full `prompt_hash` OR the pair's scoped
+/// `pair_hash` (so editing an unrelated class or relation preserves cached
+/// verdicts for unaffected pairs).
+pub(crate) fn judged_views(
     g: &Graph,
     backend: JudgeId,
     model: &str,
-    prompt_hash: &str,
+    views: &[CandidateView],
+    ctx: &JudgeContext,
 ) -> rusqlite::Result<HashSet<String>> {
-    let mut statement = g.connection().prepare(
-        "SELECT cid FROM verdicts
-         WHERE backend = ? AND model = ? AND prompt_hash = ? AND verdict IS NOT ?",
-    )?;
-    let key = params![backend.as_str(), model, prompt_hash, JUDGE_ERROR];
-    statement.query_map(key, |row| row.get(0))?.collect()
+    let with_pair_hash = has_verdict_pair_hash(g.connection())?;
+    let mut exact: HashSet<String> = HashSet::new();
+    let mut scoped: HashMap<String, HashSet<String>> = HashMap::new();
+    if with_pair_hash {
+        let mut statement = g.connection().prepare(
+            "SELECT cid, prompt_hash, pair_hash FROM verdicts
+             WHERE backend = ?1 AND model = ?2 AND verdict IS NOT ?3",
+        )?;
+        let rows = statement.query_map(params![backend.as_str(), model, JUDGE_ERROR], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (cid, ph, pair_h) = row?;
+            if ph == ctx.prompt_hash {
+                exact.insert(cid.clone());
+            }
+            if let Some(pair_h) = pair_h {
+                scoped.entry(cid).or_default().insert(pair_h);
+            }
+        }
+    } else {
+        let mut statement = g.connection().prepare(
+            "SELECT cid FROM verdicts
+             WHERE backend = ?1 AND model = ?2 AND prompt_hash = ?3 AND verdict IS NOT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![backend.as_str(), model, ctx.prompt_hash, JUDGE_ERROR],
+            |row| row.get::<_, String>(0),
+        )?;
+        for row in rows {
+            exact.insert(row?);
+        }
+    }
+    let mut done = HashSet::new();
+    for view in views {
+        if exact.contains(&view.cid) {
+            done.insert(view.cid.clone());
+            continue;
+        }
+        if let Some(hashes) = scoped.get(&view.cid)
+            && hashes.contains(&ctx.pair_hash(&view.src.class, &view.dst.class))
+        {
+            done.insert(view.cid.clone());
+        }
+    }
+    Ok(done)
 }
 
-/// Makes the stored answers under this key the latest for `cids`, as the review
-/// queue reads "latest". Otherwise, going back to a judge would skip its cached
-/// verdict and leave the queue showing another judge's. A row that's already
-/// the latest isn't touched, so an unchanged re-run writes nothing. Replacing a
-/// row gives it the newest `rowid`, which settles a tie within the second.
+/// Makes the stored answers matching `ctx` (by exact `prompt_hash` or scoped
+/// `pair_hash`) the latest for `views`, as the review queue reads "latest".
 pub(crate) fn promote(
     g: &Graph,
     backend: JudgeId,
     model: &str,
-    prompt_hash: &str,
-    cids: &[&str],
+    ctx: &JudgeContext,
+    views: &[&CandidateView],
 ) -> rusqlite::Result<()> {
+    if views.is_empty() {
+        return Ok(());
+    }
+    let with_pair_hash = has_verdict_pair_hash(g.connection())?;
     let tx = Transaction::new_unchecked(g.connection(), TransactionBehavior::Immediate)?;
     let now = now();
-    for cid in cids {
-        tx.execute(
-            "INSERT OR REPLACE INTO verdicts (cid, backend, model, prompt_hash, verdict, rel,
-                 confidence, rationale, cost_usd, cached_tokens, created_at, direction)
-             SELECT cid, backend, model, prompt_hash, verdict, rel,
-                 confidence, rationale, cost_usd, cached_tokens, ?1, direction
-             FROM verdicts v
-             WHERE cid = ?2 AND backend = ?3 AND model = ?4 AND prompt_hash = ?5
-                 AND EXISTS (SELECT 1 FROM verdicts newer
-                     WHERE newer.cid = v.cid AND newer.verdict IS NOT ?6
-                         AND (newer.created_at, newer.rowid) > (v.created_at, v.rowid))",
-            params![now, cid, backend.as_str(), model, prompt_hash, JUDGE_ERROR],
-        )?;
+    for view in views {
+        if with_pair_hash {
+            let pair_h = ctx.pair_hash(&view.src.class, &view.dst.class);
+            tx.execute(
+                "INSERT OR REPLACE INTO verdicts (cid, backend, model, prompt_hash, verdict, rel,
+                     confidence, rationale, cost_usd, cached_tokens, created_at, direction, pair_hash)
+                 SELECT cid, backend, model, prompt_hash, verdict, rel,
+                     confidence, rationale, cost_usd, cached_tokens, ?1, direction, pair_hash
+                 FROM verdicts v
+                 WHERE cid = ?2 AND backend = ?3 AND model = ?4
+                     AND (prompt_hash = ?5 OR pair_hash = ?6)
+                     AND verdict IS NOT ?7
+                     AND EXISTS (SELECT 1 FROM verdicts newer
+                         WHERE newer.cid = v.cid AND newer.verdict IS NOT ?7
+                             AND (newer.created_at, newer.rowid) > (v.created_at, v.rowid))
+                 ORDER BY v.created_at DESC, v.rowid DESC LIMIT 1",
+                params![
+                    now,
+                    view.cid,
+                    backend.as_str(),
+                    model,
+                    ctx.prompt_hash,
+                    pair_h,
+                    JUDGE_ERROR
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT OR REPLACE INTO verdicts (cid, backend, model, prompt_hash, verdict, rel,
+                     confidence, rationale, cost_usd, cached_tokens, created_at, direction)
+                 SELECT cid, backend, model, prompt_hash, verdict, rel,
+                     confidence, rationale, cost_usd, cached_tokens, ?1, direction
+                 FROM verdicts v
+                 WHERE cid = ?2 AND backend = ?3 AND model = ?4 AND prompt_hash = ?5
+                     AND EXISTS (SELECT 1 FROM verdicts newer
+                         WHERE newer.cid = v.cid AND newer.verdict IS NOT ?6
+                             AND (newer.created_at, newer.rowid) > (v.created_at, v.rowid))",
+                params![
+                    now,
+                    view.cid,
+                    backend.as_str(),
+                    model,
+                    ctx.prompt_hash,
+                    JUDGE_ERROR
+                ],
+            )?;
+        }
     }
     tx.commit()
 }

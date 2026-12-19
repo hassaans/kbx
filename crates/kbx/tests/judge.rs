@@ -1336,9 +1336,14 @@ mod cost_controls {
         wide(&vault, &[]);
         let first = batches(&vault.path);
 
-        // What a build with another `prompts/judge.system.md` would have left.
+        // What a build with another `prompts/judge.system.md` would have left
+        // (both the full prompt hash and the per-pair prompt hash include the
+        // system prompt).
         database(&vault)
-            .execute("UPDATE verdicts SET prompt_hash = 'another prompt'", [])
+            .execute(
+                "UPDATE verdicts SET prompt_hash = 'another prompt', pair_hash = 'another pair hash'",
+                [],
+            )
             .unwrap();
         wide(&vault, &[]);
         assert_eq!(batches(&vault.path), first * 2);
@@ -1353,10 +1358,53 @@ mod cost_controls {
 
         let path = vault.root().join(".kbx/ontology.yaml");
         let text = fs::read_to_string(&path).unwrap();
-        fs::write(&path, format!("{text}\n# edited\n")).unwrap();
+        let edited = text.replace(
+            "A definable idea or term.",
+            "A core technical idea or policy term.",
+        );
+        assert_ne!(text, edited);
+        fs::write(&path, edited).unwrap();
         vault.ok(&["index"]);
         wide(&vault, &[]);
-        assert_eq!(batches(&vault.path), first * 2);
+        assert!(
+            batches(&vault.path) > first,
+            "affected pairs must be re-judged"
+        );
+    }
+
+    #[test]
+    fn editing_an_unrelated_class_or_relation_preserves_cached_verdicts() {
+        let vault = indexed();
+        answering_claude(&vault.path, 0.01);
+        wide(&vault, &[]);
+        let first = batches(&vault.path);
+        assert!(first > 0);
+
+        // Add an unrelated class `Invoice` and an unrelated relation `billed_to: [Invoice] -> [Entity]`
+        // that does not admit any existing `(Concept/Procedure/Decision/Entity)` pair.
+        let path = vault.root().join(".kbx/ontology.yaml");
+        let text = fs::read_to_string(&path).unwrap();
+        let edited = text
+            .replace(
+                "  Note:      {description: \"A note that doesn't say what it is.\"}",
+                "  Note:      {description: \"A note that doesn't say what it is.\"}\n  Invoice:   {description: \"A vendor invoice.\"}",
+            )
+            .replace(
+                "  see_also:",
+                "  billed_to:   {inverse: billed_by,    domain: [Invoice],   range: [Entity],    weight: 0.5}\n  see_also:",
+            )
+            .replace("see_also, none]", "see_also, billed_to, none]");
+        assert_ne!(text, edited);
+        fs::write(&path, edited).unwrap();
+        vault.ok(&["index"]);
+
+        // Existing pairs are unaffected, so scoped verdict caching makes ZERO new calls!
+        wide(&vault, &[]);
+        assert_eq!(
+            batches(&vault.path),
+            first,
+            "unrelated class/relation edits must preserve cached verdicts for unaffected pairs"
+        );
     }
 
     #[test]

@@ -208,6 +208,41 @@ impl Judge for ClaudeCli {
             .map_err(|reason| JudgeError::Malformed(ID, reason).billed(spend.cost_usd))
     }
 
+    async fn complete_json(
+        &self,
+        system: &str,
+        user: &str,
+        schema: &str,
+    ) -> Result<Value, JudgeError> {
+        let program = program()?;
+        let workspace = Workspace::new(system, schema)
+            .map_err(|error| JudgeError::Failed(ID, error.to_string()))?;
+        let mut args = self.args(schema);
+        args.push("--append-system-prompt-file".to_string());
+        args.push(workspace.system_file().display().to_string());
+        let finished = run(
+            &program,
+            args,
+            &workspace.cwd(),
+            user.as_bytes(),
+            BATCH_TIMEOUT,
+        )
+        .await
+        .map_err(|error| match error {
+            RunError::TimedOut => JudgeError::TimedOut(ID),
+            RunError::Spawn(error) => JudgeError::Failed(ID, error.to_string()),
+        })?;
+        let response = read_response(&finished).map_err(|error| {
+            if matches!(error, JudgeError::NotLoggedIn(_)) {
+                self.cache.forget(ID);
+            }
+            error.billed(reported_cost(&finished))
+        })?;
+        response
+            .structured_output
+            .ok_or_else(|| JudgeError::Malformed(ID, "no structured_output".to_string()))
+    }
+
     fn quote(&self, batch: &[CandidateView], ctx: &JudgeContext) -> f64 {
         quote(&self.rates, batch, ctx)
     }

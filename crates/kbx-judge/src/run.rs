@@ -7,7 +7,7 @@ use sysinfo::System;
 use tracing::warn;
 
 use crate::ledger::Ledger;
-use crate::verdict::{judged, promote, store, store_error};
+use crate::verdict::{judged_views, promote, store, store_error};
 use crate::{
     Availability, CandidateView, ClaudeCli, CodexCli, Decision, Judge, JudgeContext, JudgeError,
     JudgeId, LlamaServer, Ollama, ProbeCache, Verdict, claude, codex, llama_server, ollama,
@@ -212,7 +212,7 @@ pub fn pending(
     views: &[CandidateView],
     ctx: &JudgeContext,
 ) -> rusqlite::Result<Vec<CandidateView>> {
-    let done = judged(g, judge.id(), judge.model(), &ctx.prompt_hash)?;
+    let done = judged_views(g, judge.id(), judge.model(), views, ctx)?;
     let open = views.iter().filter(|view| !done.contains(&view.cid));
     Ok(open.cloned().collect())
 }
@@ -233,9 +233,11 @@ pub async fn judge_all(
 ) -> Result<Tally, JudgeError> {
     let open = pending(judge, g, views, ctx)?;
     let waiting: HashSet<&str> = open.iter().map(|view| view.cid.as_str()).collect();
-    let answered = views.iter().map(|view| view.cid.as_str());
-    let answered: Vec<&str> = answered.filter(|cid| !waiting.contains(cid)).collect();
-    promote(g, judge.id(), judge.model(), &ctx.prompt_hash, &answered)?;
+    let answered: Vec<&CandidateView> = views
+        .iter()
+        .filter(|view| !waiting.contains(view.cid.as_str()))
+        .collect();
+    promote(g, judge.id(), judge.model(), ctx, &answered)?;
     let mut session = Session {
         judge,
         g,
@@ -313,7 +315,7 @@ impl Session<'_> {
         let (error, cost) = match self.judge.judge(batch, self.ctx).await {
             Ok(verdicts) => {
                 self.ledger.record(batch.len(), total_cost(&verdicts));
-                self.store(&verdicts)?;
+                self.store(batch, &verdicts)?;
                 return Ok(Call::Stored);
             }
             Err(error) => error.unbilled(),
@@ -329,9 +331,9 @@ impl Session<'_> {
         }
     }
 
-    fn store(&mut self, verdicts: &[Verdict]) -> rusqlite::Result<()> {
+    fn store(&mut self, batch: &[CandidateView], verdicts: &[Verdict]) -> rusqlite::Result<()> {
         let (id, model, hash) = (self.judge.id(), self.judge.model(), &self.ctx.prompt_hash);
-        store(self.g, id, model, hash, verdicts)?;
+        store(self.g, id, model, hash, batch, self.ctx, verdicts)?;
         for verdict in verdicts {
             match verdict.decision {
                 Decision::Accept => self.tally.accepted += 1,
@@ -593,7 +595,20 @@ mod tests {
             .unwrap();
         assert_eq!(other_model.sizes(), [3]);
 
-        let yaml = format!("{EXAMPLE_ONTOLOGY}\n# edited\n");
+        // A comment-only edit changes no class or relation relevant to these
+        // Concept-Concept pairs, so scoped pair_hash preserves cached verdicts.
+        let comment_yaml = format!("{EXAMPLE_ONTOLOGY}\n# edited\n");
+        let comment_ctx = JudgeContext::new(Ontology::parse(&comment_yaml).unwrap(), &comment_yaml);
+        let unchanged = Fake::costing(0.0);
+        judge_all(&unchanged, &g, &pairs, &comment_ctx, plan(10))
+            .await
+            .unwrap();
+        assert_eq!(unchanged.sizes(), Vec::<usize>::new());
+
+        // Editing Concept's description changes the scoped pair_hash for these
+        // pairs, so they are asked again.
+        let yaml =
+            EXAMPLE_ONTOLOGY.replace("A definable idea or term.", "A revised technical concept.");
         let ontology = Ontology::parse(&yaml).unwrap();
         let other_ontology = Fake::costing(0.0);
         let edited = JudgeContext::new(ontology, &yaml);

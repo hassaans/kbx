@@ -383,6 +383,7 @@ fn the_database_has_the_section_4_schema_in_wal_mode() {
                 "cached_tokens",
                 "created_at",
                 "direction",
+                "pair_hash",
             ],
         ),
         (
