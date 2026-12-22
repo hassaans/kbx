@@ -1,7 +1,8 @@
 name: Stable
 
 # CI builds with the Rust in rust-toolchain.toml, so a new stable can't turn it
-# red. This runs the same checks on the latest stable once a week, to show what
+# red. This runs the same checks on the latest stable once a week on TeamMesh
+# self-hosted Linux and macOS runners (managed by TeamMesh.app), to show what
 # the next bump will have to fix. It never runs on a push or a pull request, so
 # it can't block a merge. A failed run notifies by GitHub's default for scheduled
 # workflows. See docs/releasing.md.
@@ -13,20 +14,41 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     name: ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: linux
+            runs-on: [self-hosted, linux, teammesh-linux]
+          - os: macos
+            runs-on: [self-hosted, macos, teammesh-macos]
     env:
       RUSTUP_TOOLCHAIN: stable
+      # gemm-f16 0.19.0 inline NEON fp16 asm needs +fp16 in unoptimized aarch64-linux builds on Rust 1.100+.
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C target-feature=+fp16
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Persistent local Cargo cache
+        shell: bash
+        run: |
+          if [ "${{ matrix.os }}" = "macos" ]; then
+            cache_dir="$HOME/Library/Caches/kbx/stable-target"
+          else
+            cache_dir="$HOME/.cache/kbx/stable-target"
+          fi
+          mkdir -p "$cache_dir"
+          echo "CARGO_TARGET_DIR=$cache_dir" >> "$GITHUB_ENV"
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: rustc --version
       - run: cargo fmt --all --check

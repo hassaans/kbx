@@ -477,14 +477,14 @@ describe('release scripts', { skip: process.platform === 'win32' && 'they run on
     it('expects platform packages that exist', () => {
       const workflow = fs.readFileSync(path.join(REPO, '.github', 'workflows', 'smoke.yml'), 'utf8');
       const expected = [...workflow.matchAll(/package: (\S+)/g)].map((match) => match[1]);
-      assert.deepEqual(expected, ['kbx-linux-x64-gnu', 'kbx-darwin-arm64', 'kbx-windows-x64']);
+      assert.deepEqual(expected, ['kbx-linux-arm64-gnu', 'kbx-darwin-arm64']);
       for (const pkg of expected) assert.ok(TARGETS.some((row) => row.pkg === pkg), pkg);
     });
 
     it('waits for the shim on npm and for kbx on crates.io', () => {
       const workflow = fs.readFileSync(path.join(REPO, '.github', 'workflows', 'smoke.yml'), 'utf8');
       const waits = [...workflow.matchAll(/smoke-wait\.sh (\S+) (".*?"|\S+) /g)].map((match) => `${match[1]} ${match[2]}`);
-      assert.deepEqual(waits, ['npm kbx-cli', 'npm "${{ matrix.package }}"', `npm ${PLATFORM}`, 'crates kbx']);
+      assert.deepEqual(waits, ['npm kbx-cli', 'npm "${{ matrix.package }}"', 'npm kbx-linux-arm64-gnu', 'crates kbx']);
     });
 
     it('takes the version from a caller or by hand, and not from a Release', () => {
@@ -826,5 +826,22 @@ describe('release.yml', () => {
 
   it('dry-runs a pull request that changes the smoke workflow, because a bad one stops a release', () => {
     assert.match(workflow, /^ {6}- \.github\/workflows\/smoke\.yml\r?$/m);
+  });
+
+  it('runs every workflow job on TeamMesh self-hosted runners', () => {
+    const dir = path.join(REPO, '.github', 'workflows');
+    for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'))) {
+      const text = fs.readFileSync(path.join(dir, file), 'utf8');
+      assert.doesNotMatch(
+        text,
+        /(?:runs-on|os):\s*(?:ubuntu|macos|windows)-(?:latest|\d)/,
+        `${file} must not reference GitHub-hosted runners`,
+      );
+      assert.match(
+        text,
+        /\[self-hosted, (?:linux, teammesh-linux|macos, teammesh-macos)\]/,
+        `${file} must target TeamMesh self-hosted runners`,
+      );
+    }
   });
 });

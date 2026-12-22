@@ -97,6 +97,7 @@ impl Repo {
             .current_dir(self.root())
             .env("GIT_CONFIG_GLOBAL", self.config.path().join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("ZDOTDIR", self.config.path())
             .env("PATH", path_with_kbx())
             .env_remove("KBX_LOG");
         command

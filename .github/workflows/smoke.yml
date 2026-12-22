@@ -1,7 +1,8 @@
 name: Smoke
 
-# Installs a published kbx the way a user would, on machines that have never seen
-# it. Nothing here publishes or needs a secret. release.yml calls it at the end
+# Installs a published kbx the way a user would, in isolated prefixes on
+# TeamMesh self-hosted Linux and macOS runners (managed by TeamMesh.app).
+# Nothing here publishes or needs a secret. release.yml calls it at the end
 # of every release, and it can be started by hand. See docs/releasing.md.
 on:
   workflow_call:
@@ -19,13 +20,18 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 defaults:
   run:
     shell: bash
 
 jobs:
   version:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, teammesh-linux]
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -43,18 +49,18 @@ jobs:
   npm:
     name: npm ${{ matrix.os }}
     needs: version
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            package: kbx-linux-x64-gnu
-          - os: macos-latest
+          - os: linux
+            runs-on: [self-hosted, linux, teammesh-linux]
+            package: kbx-linux-arm64-gnu
+          - os: macos
+            runs-on: [self-hosted, macos, teammesh-macos]
             package: kbx-darwin-arm64
-          - os: windows-latest
-            package: kbx-windows-x64
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -66,11 +72,27 @@ jobs:
           node-version: 22
       - run: .github/scripts/smoke-wait.sh npm kbx-cli "$VERSION"
       - run: .github/scripts/smoke-wait.sh npm "${{ matrix.package }}" "$VERSION"
-      - run: .github/scripts/smoke-npm.sh "$VERSION" "${{ matrix.package }}" tests/fixtures/vault
+      - name: Run npm smoke test in an isolated global prefix
+        run: |
+          prefix="$RUNNER_TEMP/smoke-npm-prefix"
+          rm -rf "$prefix"
+          mkdir -p "$prefix/bin"
+          clean_path="$prefix/bin"
+          IFS=: read -ra dirs <<< "$PATH"
+          for d in "${dirs[@]}"; do
+            if [[ -n "$d" && ! -e "$d/kbx" && ! -e "$d/qmd" ]]; then
+              clean_path="$clean_path:$d"
+            fi
+          done
+          NPM_CONFIG_PREFIX="$prefix" PATH="$clean_path" \
+            .github/scripts/smoke-npm.sh "$VERSION" "${{ matrix.package }}" tests/fixtures/vault
+      - name: Clean up isolated npm prefix
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/smoke-npm-prefix"
 
   no-npm:
     needs: version
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, teammesh-linux]
     timeout-minutes: 45
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -81,12 +103,12 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - run: .github/scripts/smoke-wait.sh npm kbx-linux-x64-gnu "$VERSION"
-      - run: .github/scripts/smoke-no-npm.sh "$VERSION" kbx-linux-x64-gnu
+      - run: .github/scripts/smoke-wait.sh npm kbx-linux-arm64-gnu "$VERSION"
+      - run: .github/scripts/smoke-no-npm.sh "$VERSION" kbx-linux-arm64-gnu
 
   cargo:
     needs: version
-    runs-on: macos-latest
+    runs-on: [self-hosted, macos, teammesh-macos]
     timeout-minutes: 75
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -97,11 +119,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: .github/scripts/smoke-wait.sh crates kbx "$VERSION"
       # Outside the checkout, so it builds on stable as a user's would, and not
-      # with the version in rust-toolchain.toml.
-      - run: cargo install kbx --locked --version "$VERSION"
+      # with the version in rust-toolchain.toml. Installed into an isolated root
+      # so self-hosted runner hosts stay clean across runs.
+      - run: cargo install kbx --locked --version "$VERSION" --root "$RUNNER_TEMP/cargo-install"
         working-directory: ${{ runner.temp }}
       - name: Check the version it prints
         run: |
-          printed=$("$HOME/.cargo/bin/kbx" --version)
+          printed=$("$RUNNER_TEMP/cargo-install/bin/kbx" --version)
           echo "$printed"
           [[ $printed == "kbx $VERSION" ]]
+      - name: Clean up isolated cargo install root
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/cargo-install"

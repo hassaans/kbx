@@ -2,12 +2,14 @@ name: Release
 
 # A v* tag builds, tests and publishes. Everything else is a dry run, which does
 # all of that except publish: a pull request that touches the release tooling,
-# or a manual run. See docs/releasing.md.
+# or a manual run. Runs on TeamMesh self-hosted Linux and macOS runners
+# (managed by TeamMesh.app). See docs/releasing.md.
 on:
   push:
     tags: ['v*']
   pull_request:
     paths:
+      - .github/actionlint.yaml
       - .github/workflows/release.yml
       - .github/workflows/smoke.yml
       - .github/scripts/**
@@ -24,19 +26,21 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   preflight:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, teammesh-linux]
+    timeout-minutes: 10
+    concurrency:
+      group: release-preflight-${{ github.ref }}
+      cancel-in-progress: true
     outputs:
       version: ${{ steps.preflight.outputs.version }}
-      publish: ${{ steps.preflight.outputs.publish }}
+      publish: ${{ steps.latest.outputs.superseded == 'true' && 'false' || steps.preflight.outputs.publish }}
+      superseded: ${{ steps.latest.outputs.superseded }}
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
@@ -48,61 +52,147 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - id: latest
+        name: Skip if a newer release tag already exists on main
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != "push" || "$GITHUB_REF" != refs/tags/v* ]]; then
+            echo "superseded=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --force --prune --prune-tags origin main
+          current="${GITHUB_REF#refs/tags/v}"
+          newest="$(git tag --merged origin/main --list 'v[0-9]*.[0-9]*.[0-9]*' \
+            | sed 's/^v//' \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V \
+            | tail -n 1 || true)"
+          if [[ -n "$newest" && "$newest" != "$current" ]] && \
+             [[ "$(printf '%s\n%s\n' "$current" "$newest" | sort -V | tail -n 1)" == "$newest" ]]; then
+            echo "::notice::Superseded by newer release tag v$newest; skipping obsolete release of v$current."
+            echo "superseded=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "superseded=false" >> "$GITHUB_OUTPUT"
+          fi
 
   build:
     name: build ${{ matrix.target }}
     needs: preflight
-    runs-on: ${{ matrix.os }}
+    if: needs.preflight.outputs.superseded != 'true'
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 45
+    concurrency:
+      group: release-build-${{ github.ref }}-${{ matrix.target }}
+      cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos
+            runs-on: [self-hosted, macos, teammesh-macos]
             package: kbx-darwin-arm64
+            builder: cargo
+            run_tests: "true"
           - target: x86_64-apple-darwin
-            os: macos-15-intel
+            os: macos
+            runs-on: [self-hosted, macos, teammesh-macos]
             package: kbx-darwin-x64
-          # The oldest Ubuntu runners, because a binary needs at least the glibc
-          # it was built against.
+            builder: cargo
+            run_tests: rosetta
+          # Target glibc 2.35 (Ubuntu 22.04) via cargo-zigbuild so Linux binaries
+          # run on older distributions as well as Ubuntu 24.04.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
+            os: linux
+            runs-on: [self-hosted, linux, teammesh-linux]
             package: kbx-linux-x64-gnu
+            builder: zigbuild
+            zig_target: x86_64-unknown-linux-gnu.2.35
+            run_tests: "false"
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04-arm
+            os: linux
+            runs-on: [self-hosted, linux, teammesh-linux]
             package: kbx-linux-arm64-gnu
+            builder: zigbuild
+            zig_target: aarch64-unknown-linux-gnu.2.35
+            run_tests: "true"
           # A static CRT, because a clean Windows has no VCRUNTIME140.dll.
           - target: x86_64-pc-windows-msvc
-            os: windows-latest
+            os: linux
+            runs-on: [self-hosted, linux, teammesh-linux]
             package: kbx-windows-x64
             extension: .exe
+            builder: xwin
             rustflags: -C target-feature=+crt-static
+            run_tests: "false"
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Persistent local Cargo cache and toolchain PATH
+        shell: bash
+        run: |
+          if [ "${{ matrix.os }}" = "macos" ]; then
+            cache_dir="$HOME/Library/Caches/kbx/release-target"
+          else
+            cache_dir="$HOME/.cache/kbx/release-target"
+            [ -d "/opt/zig" ] && echo "/opt/zig" >> "$GITHUB_PATH"
+            llvm_bin=""
+            for d in /usr/lib/llvm-*/bin; do
+              [ -d "$d" ] && llvm_bin="$d"
+            done
+            [ -n "$llvm_bin" ] && echo "$llvm_bin" >> "$GITHUB_PATH"
+          fi
+          mkdir -p "$cache_dir"
+          echo "CARGO_TARGET_DIR=$cache_dir" >> "$GITHUB_ENV"
       # The version comes from rust-toolchain.toml, and the target is added to it.
       - run: rustup toolchain install
       - run: rustup target add ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - run: cargo build --release --package kbx --locked --target ${{ matrix.target }}
-      - run: cargo test --release --workspace --locked --target ${{ matrix.target }}
-      - run: node --test "npm/test/*.test.js"
+      - name: Build release binary
         shell: bash
-        env:
-          KBX_BINARY: target/${{ matrix.target }}/release/kbx${{ matrix.extension }}
-      - run: |
-          mkdir staged
-          cp "target/${{ matrix.target }}/release/kbx${{ matrix.extension }}" \
+        run: |
+          case "${{ matrix.builder }}" in
+            cargo)
+              cargo build --release --package kbx --locked --target "${{ matrix.target }}"
+              ;;
+            zigbuild)
+              cargo zigbuild --release --package kbx --locked --target "${{ matrix.zig_target }}"
+              ;;
+            xwin)
+              rm -f "$HOME/.cache/cargo-xwin/clang-cl"
+              cargo xwin build --release --package kbx --locked --target "${{ matrix.target }}"
+              ;;
+            *)
+              echo "unknown builder: ${{ matrix.builder }}" >&2
+              exit 1
+              ;;
+          esac
+      - name: Run release tests on native-capable targets
+        shell: bash
+        run: |
+          can_run=0
+          if [ "${{ matrix.run_tests }}" = "true" ]; then
+            can_run=1
+          elif [ "${{ matrix.run_tests }}" = "rosetta" ] && arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+            can_run=1
+          fi
+          if [ "$can_run" -eq 1 ]; then
+            cargo test --release --workspace --locked --target "${{ matrix.target }}"
+            KBX_BINARY="${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release/kbx${{ matrix.extension }}" \
+              node --test "npm/test/*.test.js"
+          else
+            echo "Skipping native test execution for cross-compiled target ${{ matrix.target }}."
+          fi
+      - name: Stage release binary
+        shell: bash
+        run: |
+          mkdir -p staged
+          cp "${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release/kbx${{ matrix.extension }}" \
             "staged/${{ matrix.package }}${{ matrix.extension }}"
-        shell: bash
       - uses: actions/upload-artifact@v7
         with:
           name: binary-${{ matrix.package }}
@@ -112,7 +202,12 @@ jobs:
   # On Linux, so the tarballs keep the binaries' exec bit.
   pack:
     needs: [preflight, build]
-    runs-on: ubuntu-latest
+    if: needs.preflight.outputs.superseded != 'true'
+    runs-on: [self-hosted, linux, teammesh-linux]
+    timeout-minutes: 15
+    concurrency:
+      group: release-pack-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v7
         with:
@@ -133,8 +228,13 @@ jobs:
           npm/pack.sh kbx-cli dist
       - name: Run the binary from its tarball
         run: |
-          mkdir smoke
-          tar -xzf "dist/kbx-linux-x64-gnu-$VERSION.tgz" -C smoke
+          mkdir -p smoke
+          case "$(uname -m)" in
+            aarch64|arm64) native_pkg="kbx-linux-arm64-gnu" ;;
+            x86_64|amd64) native_pkg="kbx-linux-x64-gnu" ;;
+            *) echo "unsupported Linux arch: $(uname -m)" >&2; exit 1 ;;
+          esac
+          tar -xzf "dist/${native_pkg}-${VERSION}.tgz" -C smoke
           smoke/package/bin/kbx --version
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
@@ -157,19 +257,34 @@ jobs:
   # npm and crates.io versions can't be taken back.
   package-crates:
     needs: preflight
-    runs-on: ubuntu-latest
+    if: needs.preflight.outputs.superseded != 'true'
+    runs-on: [self-hosted, linux, teammesh-linux]
+    timeout-minutes: 20
+    concurrency:
+      group: release-package-crates-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      # gemm-f16 0.19.0 inline NEON fp16 asm needs +fp16 in unoptimized aarch64-linux builds on Rust 1.100+.
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C target-feature=+fp16
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Persistent local Cargo cache
+        run: |
+          mkdir -p "$HOME/.cache/kbx/release-target"
+          echo "CARGO_TARGET_DIR=$HOME/.cache/kbx/release-target" >> "$GITHUB_ENV"
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
       - run: cargo package --workspace --locked
 
   github-release:
     needs: [preflight, build, pack, package-crates]
     if: needs.preflight.outputs.publish == 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, teammesh-linux]
+    timeout-minutes: 15
+    concurrency:
+      group: release-github-release
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -188,7 +303,11 @@ jobs:
   npm-publish:
     needs: [preflight, github-release]
     if: needs.preflight.outputs.publish == 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, teammesh-linux]
+    timeout-minutes: 20
+    concurrency:
+      group: release-npm-publish
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
         with:
@@ -214,7 +333,14 @@ jobs:
   cargo-publish:
     needs: [preflight, github-release]
     if: needs.preflight.outputs.publish == 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, teammesh-linux]
+    timeout-minutes: 30
+    concurrency:
+      group: release-cargo-publish
+      cancel-in-progress: false
+    env:
+      # gemm-f16 0.19.0 inline NEON fp16 asm needs +fp16 in unoptimized aarch64-linux builds on Rust 1.100+.
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C target-feature=+fp16
     steps:
       - uses: actions/checkout@v7
         with:
