@@ -18,12 +18,29 @@ cd "$work"
 tar -xzf "$(npm pack "$package@$version" --silent)"
 binary=$work/package/bin/kbx
 
-# Every other folder stays, so doctor sees a normal machine.
+# Every other tool stays, so doctor sees a normal machine without npm, node or qmd.
+# On Linux environments where apt installs node/npm into /usr/bin, dropping the
+# whole folder would also drop coreutils, so mirror such folders without them.
 clean=
+clean_idx=0
 IFS=: read -ra folders <<<"$PATH"
 for folder in "${folders[@]}"; do
+  [[ -n $folder && -d $folder ]] || continue
   if [[ ! -e $folder/npm && ! -e $folder/node && ! -e $folder/qmd ]]; then
     clean+=${clean:+:}$folder
+  else
+    mirror="$work/path-$clean_idx"
+    clean_idx=$((clean_idx + 1))
+    mkdir -p "$mirror"
+    for entry in "$folder"/*; do
+      [[ -e $entry || -L $entry ]] || continue
+      base=$(basename "$entry")
+      case "$base" in
+        npm|node|qmd) continue ;;
+      esac
+      ln -s "$entry" "$mirror/$base" 2>/dev/null || true
+    done
+    clean+=${clean:+:}$mirror
   fi
 done
 

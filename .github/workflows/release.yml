@@ -263,6 +263,9 @@ jobs:
     concurrency:
       group: release-package-crates-${{ github.ref }}
       cancel-in-progress: true
+    env:
+      # gemm-f16 0.19.0 inline NEON fp16 asm needs +fp16 in unoptimized aarch64-linux builds on Rust 1.100+.
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C target-feature=+fp16
     steps:
       - uses: actions/checkout@v7
         with:
@@ -335,6 +338,9 @@ jobs:
     concurrency:
       group: release-cargo-publish
       cancel-in-progress: false
+    env:
+      # gemm-f16 0.19.0 inline NEON fp16 asm needs +fp16 in unoptimized aarch64-linux builds on Rust 1.100+.
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C target-feature=+fp16
     steps:
       - uses: actions/checkout@v7
         with:
