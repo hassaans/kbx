@@ -1,9 +1,15 @@
 name: CI
 
+# Runs on TeamMesh self-hosted Linux and macOS runners (managed by TeamMesh.app).
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -11,16 +17,30 @@ permissions:
 jobs:
   check:
     name: ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: linux
+            runs-on: [self-hosted, linux, teammesh-linux]
+          - os: macos
+            runs-on: [self-hosted, macos, teammesh-macos]
     steps:
       - uses: actions/checkout@v7
+      - name: Persistent local Cargo cache
+        shell: bash
+        run: |
+          if [ "${{ matrix.os }}" = "macos" ]; then
+            cache_dir="$HOME/Library/Caches/kbx/ci-target"
+          else
+            cache_dir="$HOME/.cache/kbx/ci-target"
+          fi
+          mkdir -p "$cache_dir"
+          echo "CARGO_TARGET_DIR=$cache_dir" >> "$GITHUB_ENV"
       # The version and components come from rust-toolchain.toml.
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
@@ -28,7 +48,14 @@ jobs:
         with:
           node-version: 22
       - run: cargo build --package kbx --locked
-      - run: node --test "npm/test/*.test.js"
+      - run: KBX_BINARY="${CARGO_TARGET_DIR:-target}/debug/kbx" node --test "npm/test/*.test.js"
         shell: bash
-        env:
-          KBX_BINARY: target/debug/kbx${{ runner.os == 'Windows' && '.exe' || '' }}
+      - name: Check workflows
+        if: matrix.os == 'linux'
+        run: |
+          if ! command -v actionlint >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/bin"
+            bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7 "$RUNNER_TEMP/bin"
+            export PATH="$RUNNER_TEMP/bin:$PATH"
+          fi
+          actionlint
