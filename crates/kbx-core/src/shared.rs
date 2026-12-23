@@ -362,6 +362,35 @@ pub fn import_shared_state(
         report.relations += 1;
     }
 
+    // Reconcile imported tombstones (reject/defer reviews) against ALL local
+    // accepted relations, including ones whose shared relation JSON file was
+    // already deleted by the rejecting device.
+    let local_accepted: Vec<(String, String, String, i64)> = {
+        let mut stmt = tx.prepare("SELECT src, dst, rel, coalesce(decided_at, 0) FROM accepted")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (src, dst, rel, acc_at) in local_accepted {
+        if let Some((decision, rev_at)) =
+            latest_review.get(&(src.clone(), dst.clone(), rel.clone()))
+            && decision != "accept"
+            && *rev_at >= acc_at
+        {
+            unlink_accepted(&tx, ontology, &src, &dst, &rel)?;
+            tx.execute(
+                "DELETE FROM accepted WHERE src = ? AND dst = ? AND rel = ?",
+                params![src, dst, rel],
+            )?;
+        }
+    }
+
     if has_type_tables(&tx)? {
         let with_tr_reviewer = has_column(&tx, "type_reviews", "reviewer")?;
         for tr in &type_reviews {
@@ -412,32 +441,42 @@ pub fn import_shared_state(
             })?;
             for row in rows {
                 let (note_id, class, decided_at) = row?;
-                rejected_types.insert((note_id, class), decided_at);
+                let canonical = ontology.resolve_class(&class).unwrap_or(&class).to_string();
+                let entry = rejected_types
+                    .entry((note_id, canonical))
+                    .or_insert(i64::MIN);
+                if decided_at > *entry {
+                    *entry = decided_at;
+                }
             }
         }
 
         let with_at_reviewer = has_column(&tx, "accepted_types", "reviewer")?;
         for item in &accepted_types {
-            if rejected_types
-                .get(&(item.note_id.clone(), item.class.clone()))
-                .is_some_and(|&rej_at| rej_at >= item.decided_at)
-            {
-                continue;
-            }
-            let existing_at: Option<i64> = tx
-                .query_row(
-                    "SELECT decided_at FROM accepted_types WHERE note_id = ?",
-                    [&item.note_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if existing_at.is_some_and(|at| at > item.decided_at) {
-                continue;
-            }
             let canonical = ontology
                 .resolve_class(&item.class)
                 .unwrap_or(&item.class)
                 .to_string();
+            if rejected_types
+                .get(&(item.note_id.clone(), canonical.clone()))
+                .is_some_and(|&rej_at| rej_at >= item.decided_at)
+            {
+                continue;
+            }
+            let existing: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT class, decided_at FROM accepted_types WHERE note_id = ?",
+                    [&item.note_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if existing
+                .as_ref()
+                .is_some_and(|(_, at)| *at > item.decided_at)
+            {
+                continue;
+            }
+            let prev_class = existing.map(|(c, _)| c);
             if with_at_reviewer {
                 tx.execute(
                     "INSERT INTO accepted_types (note_id, class, decided_at, reviewer)
@@ -458,12 +497,50 @@ pub fn import_shared_state(
                     params![item.note_id, canonical, item.decided_at],
                 )?;
             }
-            // Apply to `files.type` when the note is indexed as the untyped default.
-            tx.execute(
-                "UPDATE files SET type = ?1 WHERE id = ?2 AND type = ?3",
-                params![canonical, item.note_id, DEFAULT_CLASS],
-            )?;
+            // Materialize into `files.type` when the note currently holds the untyped
+            // default or the previous accepted type, preserving explicit frontmatter types.
+            match prev_class.as_deref() {
+                Some(prev) => {
+                    tx.execute(
+                        "UPDATE files SET type = ?1 WHERE id = ?2 AND (type = ?3 OR type = '' OR type = ?4)",
+                        params![canonical, item.note_id, DEFAULT_CLASS, prev],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "UPDATE files SET type = ?1 WHERE id = ?2 AND (type = ?3 OR type = '')",
+                        params![canonical, item.note_id, DEFAULT_CLASS],
+                    )?;
+                }
+            }
             report.types += 1;
+        }
+
+        // Reconcile imported type rejections against ALL existing local accepted_types
+        // rows, including ones whose shared accepted-type JSON file was deleted.
+        let local_types: Vec<(String, String, i64)> = {
+            let mut stmt = tx.prepare("SELECT note_id, class, decided_at FROM accepted_types")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (note_id, class, acc_at) in local_types {
+            let canonical = ontology.resolve_class(&class).unwrap_or(&class).to_string();
+            if rejected_types
+                .get(&(note_id.clone(), canonical))
+                .is_some_and(|&rej_at| rej_at >= acc_at)
+            {
+                tx.execute("DELETE FROM accepted_types WHERE note_id = ?", [&note_id])?;
+                tx.execute(
+                    "UPDATE files SET type = ?1 WHERE id = ?2 AND type = ?3",
+                    params![DEFAULT_CLASS, note_id, class],
+                )?;
+            }
         }
     }
 
@@ -795,5 +872,208 @@ mod tests {
         assert_eq!(types[0].note_id, "n3");
         assert_eq!(types[0].class, "Concept");
         assert_eq!(graph_b.node("n3").unwrap().unwrap().class, "Concept");
+    }
+
+    #[test]
+    fn shared_import_applies_tombstones_for_deleted_relation_and_type_files_and_updates_materialized_types()
+     {
+        let dir = TempDir::new().unwrap();
+        let vault = dir.path().join("vault");
+        let state_a = dir.path().join("state-a");
+        let state_b = dir.path().join("state-b");
+        let shared = vault.join(".tm/kb");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&state_a).unwrap();
+        fs::create_dir_all(&state_b).unwrap();
+
+        fs::write(
+            vault.join("a.md"),
+            "---\nid: n1\ntype: Concept\ntitle: Rate Limiting\n---\nToken buckets.\n",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("b.md"),
+            "---\nid: n2\ntype: Procedure\ntitle: API Gateway\n---\nGateway config.\n",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("c.md"),
+            "---\nid: n3\ntitle: Untyped Doc\n---\nSome doc.\n",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("d.md"),
+            "---\nid: n4\ntitle: Another Untyped Doc\n---\nAnother doc.\n",
+        )
+        .unwrap();
+
+        let ontology = Ontology::parse(EXAMPLE_ONTOLOGY).unwrap();
+        let exclusions = Exclusions::new(&vault, &[]).unwrap();
+        let defaults = TypeDefaults::default();
+
+        let mut graph_a = Graph::open(&state_a.join("graph.sqlite")).unwrap();
+        let mut graph_b = Graph::open(&state_b.join("graph.sqlite")).unwrap();
+        for g in [&mut graph_a, &mut graph_b] {
+            index_vault(
+                g,
+                &vault,
+                EXAMPLE_ONTOLOGY,
+                &exclusions,
+                &defaults,
+                &IndexOptions::default(),
+            )
+            .unwrap();
+        }
+
+        // Device A accepts a relation and two untyped notes, then exports.
+        let pair_cid = cid("n2", "n1");
+        let h2: String = graph_a
+            .connection()
+            .query_row("SELECT content_hash FROM files WHERE id = 'n2'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let h1: String = graph_a
+            .connection()
+            .query_row("SELECT content_hash FROM files WHERE id = 'n1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        graph_a
+            .connection()
+            .execute(
+                "INSERT INTO candidates (cid, src, dst, generators, features, score, created_at, src_hash, dst_hash)
+                 VALUES (?1, 'n2', 'n1', '[]', '{}', 0.9, 100, ?2, ?3)",
+                params![pair_cid, h2, h1],
+            )
+            .unwrap();
+        let mut preview = Preview::default();
+        accept_unwritten_with_reviewer(
+            &graph_a,
+            &vault,
+            &ontology,
+            &pair_cid,
+            Decision {
+                rel: Some("depends_on"),
+                reason: Some("initial"),
+            },
+            Some("alice"),
+            &mut preview,
+        )
+        .unwrap();
+        accept_type_with_reviewer(
+            &graph_a,
+            &vault,
+            &ontology,
+            "n3",
+            Some("Concept"),
+            None,
+            Some("alice"),
+            false,
+        )
+        .unwrap();
+        accept_type_with_reviewer(
+            &graph_a,
+            &vault,
+            &ontology,
+            "n4",
+            Some("Concept"),
+            None,
+            Some("alice"),
+            false,
+        )
+        .unwrap();
+        export_shared_state(&graph_a, &shared, None).unwrap();
+
+        // Device B imports initial acceptances.
+        import_shared_state(&graph_b, &ontology, &shared).unwrap();
+        assert_eq!(accepted_relations(graph_b.connection()).unwrap().len(), 1);
+        assert_eq!(graph_b.node("n3").unwrap().unwrap().class, "Concept");
+        assert_eq!(graph_b.node("n4").unwrap().unwrap().class, "Concept");
+
+        // Device A later:
+        //  1) rejects the relation (removing relations/*.json on export)
+        //  2) rejects n3's accepted type (removing types/n3.json on export)
+        //  3) changes n4's accepted type from Concept -> Procedure
+        //  4) tries to overwrite explicit-frontmatter n1 (Concept) -> must preserve explicit frontmatter!
+        let later = 9_999_999_999i64;
+        graph_a
+            .connection()
+            .execute(
+                "DELETE FROM accepted WHERE src = 'n2' AND dst = 'n1' AND rel = 'depends_on'",
+                [],
+            )
+            .unwrap();
+        graph_a
+            .connection()
+            .execute(
+                "UPDATE reviews SET decision = 'reject', decided_at = ?1
+                 WHERE src = 'n2' AND dst = 'n1' AND rel = 'depends_on'",
+                [later],
+            )
+            .unwrap();
+        graph_a
+            .connection()
+            .execute("DELETE FROM accepted_types WHERE note_id = 'n3'", [])
+            .unwrap();
+        graph_a
+            .connection()
+            .execute(
+                "UPDATE type_reviews SET decision = 'reject', decided_at = ?1
+                 WHERE note_id = 'n3' AND class = 'Concept'",
+                [later],
+            )
+            .unwrap();
+        graph_a
+            .connection()
+            .execute(
+                "UPDATE accepted_types SET class = 'Procedure', decided_at = ?1 WHERE note_id = 'n4'",
+                [later],
+            )
+            .unwrap();
+        graph_a
+            .connection()
+            .execute(
+                "INSERT INTO accepted_types (note_id, class, decided_at, reviewer)
+                 VALUES ('n1', 'Procedure', ?1, 'alice')",
+                [later],
+            )
+            .unwrap();
+        export_shared_state(&graph_a, &shared, None).unwrap();
+
+        // Verify Device A deleted the rejected relation and rejected type JSON files.
+        assert!(
+            read_json_files::<SharedAcceptedRelation>(&shared.join(RELATIONS_DIR))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Device B pulls again:
+        import_shared_state(&graph_b, &ontology, &shared).unwrap();
+
+        // 1) Relation acceptance and kbx edge were withdrawn on Device B despite deleted relation file.
+        assert!(
+            accepted_relations(graph_b.connection()).unwrap().is_empty(),
+            "rejected relation must be removed from local accepted table"
+        );
+        assert!(
+            !graph_b
+                .neighbors("n2")
+                .unwrap()
+                .iter()
+                .any(|n| n.origin == "kbx"),
+            "kbx edge must be unlinked on tombstone import"
+        );
+
+        // 2) n3's accepted type was withdrawn and files.type reset to Note.
+        let b_types = accepted_types(&graph_b).unwrap();
+        assert!(!b_types.iter().any(|t| t.note_id == "n3"));
+        assert_eq!(graph_b.node("n3").unwrap().unwrap().class, DEFAULT_CLASS);
+
+        // 3) n4's materialized files.type updated from Concept -> Procedure.
+        assert_eq!(graph_b.node("n4").unwrap().unwrap().class, "Procedure");
+
+        // 4) n1's explicit frontmatter type (Concept) was NOT overwritten by a shared acceptance.
+        assert_eq!(graph_b.node("n1").unwrap().unwrap().class, "Concept");
     }
 }

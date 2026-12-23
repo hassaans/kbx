@@ -777,3 +777,82 @@ fn serve_helper_handles_warm_queries_isolation_and_purge() {
     let status = child.wait().unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn punctuation_variant_cluster_names_get_collision_free_state_dirs() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let state_base = root.join("local-state");
+    fs::create_dir_all(root.join(".kbx")).unwrap();
+    fs::create_dir_all(root.join("dirs/dot")).unwrap();
+    fs::create_dir_all(root.join("dirs/under")).unwrap();
+    fs::write(
+        root.join(".kbx/kbx.toml"),
+        format!(
+            "vault = \".\"\nsearch = \"builtin\"\nstate_dir = \"{}\"\n\n[clusters.entries.\"org.a\"]\npath = \"dirs/dot\"\n\n[clusters.entries.\"org_a\"]\npath = \"dirs/under\"\n",
+            state_base.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("dirs/dot/doc.md"),
+        "---\nid: DOT-1\ntype: Note\ntitle: Dot Org\n---\nONLY_IN_ORG_DOT_A\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("dirs/under/doc.md"),
+        "---\nid: UNDER-1\ntype: Note\ntitle: Under Org\n---\nONLY_IN_ORG_UNDER_A\n",
+    )
+    .unwrap();
+
+    let listed = run_kbx(root, &["clusters", "list", "--json"], &[]);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    let clusters: Value = serde_json::from_str(&stdout(&listed)).unwrap();
+    let arr = clusters.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "{clusters}");
+    assert_ne!(
+        arr[0]["state_dir"], arr[1]["state_dir"],
+        "org.a and org_a must never share a state_dir: {clusters}"
+    );
+
+    let idx_dot = run_kbx(root, &["--cluster", "org.a", "index"], &[]);
+    assert!(idx_dot.status.success(), "{}", stderr(&idx_dot));
+    let idx_under = run_kbx(root, &["--cluster", "org_a", "index"], &[]);
+    assert!(idx_under.status.success(), "{}", stderr(&idx_under));
+
+    let dot_out = run_kbx(
+        root,
+        &[
+            "--cluster",
+            "org.a",
+            "search",
+            "ONLY_IN_ORG_UNDER_A",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(dot_out.status.success(), "{}", stderr(&dot_out));
+    let dot_hits: Value = serde_json::from_str(&stdout(&dot_out)).unwrap();
+    assert!(
+        dot_hits["hits"].as_array().unwrap().is_empty(),
+        "org.a leaked org_a notes: {dot_hits}"
+    );
+
+    let under_out = run_kbx(
+        root,
+        &[
+            "--cluster",
+            "org_a",
+            "search",
+            "ONLY_IN_ORG_DOT_A",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(under_out.status.success(), "{}", stderr(&under_out));
+    let under_hits: Value = serde_json::from_str(&stdout(&under_out)).unwrap();
+    assert!(
+        under_hits["hits"].as_array().unwrap().is_empty(),
+        "org_a leaked org.a notes: {under_hits}"
+    );
+}

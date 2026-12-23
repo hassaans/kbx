@@ -1265,22 +1265,36 @@ struct ResolvedCluster {
 }
 
 fn sanitize_cluster_slug(name: &str) -> String {
-    let mut slug = String::with_capacity(name.len());
+    // Plain lowercase ASCII [a-z0-9-] (standard org slugs, with no underscore,
+    // punctuation, or case ambiguity) maps bijectively to itself.
+    let simple = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if simple {
+        return name.to_string();
+    }
+    // Any other cluster name gets a readable lowercase prefix plus a 12-hex-char
+    // SHA-256 suffix of the exact raw name. Because `_` never appears in the
+    // simple branch, the two spaces are disjoint and names like `org.a`, `org_a`,
+    // and `OrgA` never collide even on case-insensitive filesystems.
+    let mut prefix = String::with_capacity(name.len());
     for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-            slug.push(ch);
-        } else if ch == '/' || ch == '\\' {
-            slug.push_str("__");
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            prefix.push(ch.to_ascii_lowercase());
         } else {
-            slug.push('_');
+            prefix.push('_');
         }
     }
-    let trimmed = slug.trim_matches('_');
-    if trimmed.is_empty() {
-        "cluster".to_string()
+    let trimmed = prefix.trim_matches('_');
+    let base = if trimmed.is_empty() {
+        "cluster"
     } else {
-        trimmed.to_string()
-    }
+        trimmed
+    };
+    let digest = Sha256::digest(name.as_bytes());
+    let hex: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{base}_{hex}")
 }
 
 fn resolve_clusters(
