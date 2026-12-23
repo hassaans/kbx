@@ -93,7 +93,7 @@ jobs:
             runs-on: [self-hosted, macos, teammesh-macos]
             package: kbx-darwin-arm64
             builder: cargo
-            run_tests: "true"
+            run_tests: native
           - target: x86_64-apple-darwin
             os: macos
             runs-on: [self-hosted, macos, teammesh-macos]
@@ -108,14 +108,14 @@ jobs:
             package: kbx-linux-x64-gnu
             builder: zigbuild
             zig_target: x86_64-unknown-linux-gnu.2.35
-            run_tests: "false"
+            run_tests: native
           - target: aarch64-unknown-linux-gnu
             os: linux
             runs-on: [self-hosted, linux, teammesh-linux]
             package: kbx-linux-arm64-gnu
             builder: zigbuild
             zig_target: aarch64-unknown-linux-gnu.2.35
-            run_tests: "true"
+            run_tests: native
           - target: x86_64-unknown-linux-musl
             os: linux
             runs-on: [self-hosted, linux, teammesh-linux]
@@ -219,9 +219,16 @@ jobs:
       - name: Run release tests on native-capable targets
         shell: bash
         run: |
+          host_arch="$(uname -m)"
+          case "$host_arch" in
+            arm64) host_arch="aarch64" ;;
+            amd64) host_arch="x86_64" ;;
+          esac
           can_run=0
-          if [ "${{ matrix.run_tests }}" = "true" ]; then
-            can_run=1
+          if [ "${{ matrix.run_tests }}" = "native" ]; then
+            case "${{ matrix.target }}" in
+              "${host_arch}"-*) can_run=1 ;;
+            esac
           elif [ "${{ matrix.run_tests }}" = "rosetta" ] && arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
             can_run=1
           fi
@@ -235,7 +242,7 @@ jobs:
             KBX_BINARY="${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release/kbx${{ matrix.extension }}" \
               node --test "npm/test/*.test.js"
           else
-            echo "Skipping native test execution for cross-compiled target ${{ matrix.target }}."
+            echo "Skipping native test execution for cross-compiled target ${{ matrix.target }} on ${host_arch}."
           fi
       - name: Sign macOS binary with hardened runtime (when identity is configured)
         if: matrix.os == 'macos'
@@ -316,7 +323,9 @@ jobs:
           done
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
-      - uses: actions/upload-artifact@v7
+      - name: Upload npm tarballs for publishing
+        if: needs.preflight.outputs.publish == 'true'
+        uses: actions/upload-artifact@v7
         with:
           name: npm-tarballs
           path: dist/*.tgz
@@ -437,6 +446,38 @@ jobs:
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  # Delete handoff artifacts immediately once every consumer has succeeded, so
+  # PR dry runs and completed releases consume zero artifact storage quota.
+  # On failed runs (dry run or publish), retain them (for 1 day) so re-running
+  # failed jobs still has its upstream artifacts.
+  cleanup-artifacts:
+    needs: [preflight, build, pack, github-release, npm-publish]
+    if: >-
+      always() &&
+      needs.preflight.result == 'success' &&
+      needs.preflight.outputs.superseded != 'true' &&
+      ((needs.preflight.outputs.publish != 'true' && needs.pack.result == 'success') ||
+        (needs.github-release.result == 'success' && needs.npm-publish.result == 'success'))
+    runs-on: [self-hosted, linux, teammesh-linux]
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Delete workflow handoff artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ids=$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired | not) | .id')
+          count=0
+          while IFS= read -r id; do
+            [ -n "$id" ] || continue
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}"
+            count=$((count + 1))
+          done <<<"$ids"
+          echo "Deleted ${count} handoff artifact(s) from run ${GITHUB_RUN_ID}."
 
   # Called here, because the Release comes from GITHUB_TOKEN, and GitHub starts no
   # workflows for that. See docs/releasing.md.

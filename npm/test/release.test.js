@@ -836,6 +836,28 @@ describe('release.yml', () => {
     assert.match(workflow, /^ {6}- \.github\/workflows\/smoke\.yml\r?$/m);
   });
 
+  it('skips uploading npm-tarballs on dry runs and deletes handoff artifacts once consumed', () => {
+    const pack = block('pack');
+    assert.match(
+      pack,
+      /if: needs\.preflight\.outputs\.publish == 'true'\r?\n {8}uses: actions\/upload-artifact@v7\r?\n {8}with:\r?\n {10}name: npm-tarballs/,
+    );
+    const uploads = workflow.match(/uses: actions\/upload-artifact@/g) || [];
+    const retentions = workflow.match(/^ +retention-days: 1\r?$/gm) || [];
+    assert.equal(retentions.length, uploads.length, 'every upload-artifact must set retention-days: 1');
+
+    const cleanup = block('cleanup-artifacts');
+    assert.deepEqual(
+      needs('cleanup-artifacts'),
+      ['preflight', 'build', 'pack', 'github-release', 'npm-publish'],
+    );
+    assert.match(cleanup, /^ {6}actions: write\r?$/m);
+    assert.match(cleanup, /always\(\)/);
+    assert.match(cleanup, /needs\.preflight\.outputs\.publish != 'true' && needs\.pack\.result == 'success'/);
+    assert.match(cleanup, /needs\.github-release\.result == 'success' && needs\.npm-publish\.result == 'success'/);
+    assert.match(cleanup, /gh api -X DELETE "repos\/\$\{GITHUB_REPOSITORY\}\/actions\/artifacts\/\$\{id\}"/);
+  });
+
   it('runs every workflow job on TeamMesh self-hosted runners', () => {
     const dir = path.join(REPO, '.github', 'workflows');
     for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'))) {
