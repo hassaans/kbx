@@ -95,6 +95,8 @@ struct Turn {
     completed: bool,
     /// Why the turn failed. The `error` events before it may be retries.
     failure: Option<String>,
+    /// True if any tool/command execution item appeared in the JSONL stream.
+    tool_used: bool,
 }
 
 impl CodexCli {
@@ -109,7 +111,11 @@ impl CodexCli {
         }
     }
 
-    /// The §6.2 invocation. The prompt comes on stdin.
+    /// Pure zero-tool, zero-hook API invocation. Runs in an empty temp folder
+    /// outside the vault with `--ignore-user-config`, `--ignore-rules`,
+    /// `--no-subagents`, and all execution/MCP/plugin/browser tools disabled so
+    /// it neither loads `AGENTS.md`/hooks/skills nor conflicts with nested OS
+    /// sandboxes. The prompt comes strictly on stdin.
     fn args(&self, workspace: &Workspace) -> Vec<String> {
         let schema = workspace.schema_file().display().to_string();
         let cwd = workspace.cwd().display().to_string();
@@ -119,9 +125,26 @@ impl CodexCli {
             "--output-schema",
             &schema,
             "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--no-subagents",
             "--skip-git-repo-check",
-            "--sandbox",
-            "read-only",
+            "--disable",
+            "hooks",
+            "--disable",
+            "shell_tool",
+            "--disable",
+            "unified_exec",
+            "--disable",
+            "apps",
+            "--disable",
+            "plugins",
+            "--disable",
+            "view_image",
+            "--disable",
+            "browser_use",
+            "--disable",
+            "computer_use",
             "-C",
             &cwd,
             "--model",
@@ -310,10 +333,25 @@ fn events(stdout: &str) -> Turn {
     }) {
         let text = |value: &Value, key: &str| value.get(key)?.as_str().map(String::from);
         match event.get("type").and_then(Value::as_str) {
+            Some("item.started") => {
+                let kind = event["item"].get("type").and_then(Value::as_str);
+                if let Some(kind) = kind
+                    && kind != "agent_message"
+                    && kind != "reasoning"
+                {
+                    turn.tool_used = true;
+                }
+            }
             Some("item.completed") => {
                 let item = &event["item"];
-                if item.get("type").and_then(Value::as_str) == Some("agent_message") {
-                    turn.answer = text(item, "text");
+                match item.get("type").and_then(Value::as_str) {
+                    Some("agent_message") => {
+                        turn.answer = text(item, "text");
+                    }
+                    Some("reasoning") | None => {}
+                    Some(_) => {
+                        turn.tool_used = true;
+                    }
                 }
             }
             Some("turn.completed") => {
@@ -338,6 +376,12 @@ fn events(stdout: &str) -> Turn {
 }
 
 fn validate_turn(finished: &Finished, turn: Turn) -> Result<Turn, JudgeError> {
+    if turn.tool_used {
+        return Err(JudgeError::Failed(
+            ID,
+            "codex attempted a tool call in zero-tool API mode".to_string(),
+        ));
+    }
     if finished.success && turn.failure.is_none() {
         return Ok(turn);
     }
@@ -458,5 +502,15 @@ mod tests {
         let input = stdin_for(&[], &ctx);
         assert!(input.starts_with(crate::SYSTEM_PROMPT.as_bytes()));
         assert!(input.ends_with(b"[]"));
+    }
+
+    #[test]
+    fn tool_execution_item_fails_closed() {
+        let with_cmd = r#"{"type":"item.completed","item":{"type":"command_execution","command":"ls"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"{\"ok\":true}"}}
+{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#;
+        let err = read_turn(&finished(true, with_cmd)).err().unwrap();
+        assert!(matches!(err, JudgeError::Failed(ID, _)), "{err}");
+        assert!(err.to_string().contains("zero-tool API mode"), "{err}");
     }
 }

@@ -19,8 +19,8 @@ use kbx_gen::{
 };
 use kbx_judge::{
     Availability, Judge as Backend, JudgeContext, JudgeId, Plan, Tally, backend, backends,
-    confirm_type_proposals, first_ready, judge_all, judge_cascading, pending, pinned_backends,
-    route, view_tokens, views,
+    confirm_type_proposals_budgeted, first_ready, judge_all, judge_cascading, pending,
+    pinned_backends, route, view_tokens, views,
 };
 use tokio::runtime;
 use tracing::warn;
@@ -94,11 +94,14 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         IndexState::Current => {}
     }
     let exclusions = project.exclusions()?;
-    if !read_only {
-        forget_excluded(&project, &mut graph, &yaml, &exclusions)?;
-    }
+    let excluded_dropped = if !read_only {
+        forget_excluded(&project, &mut graph, &yaml, &exclusions)?
+    } else {
+        false
+    };
     // After the line above, which can be what empties the graph. The run goes
-    // on, as an empty graph still has to empty the search index.
+    // on, as an empty graph still has to empty the search index when notes were
+    // legitimately excluded or removed.
     let empty = graph.stats()?.nodes == 0;
     if empty {
         println!(
@@ -142,7 +145,7 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
             options.embed_minutes,
         )?),
         (Some(_), SearchBackend::Builtin) if !read_only => {
-            builtin::forget(&project, &graph)?;
+            builtin::forget(&project, &graph, excluded_dropped)?;
             None
         }
         (Some(_), _) => None,
@@ -244,12 +247,13 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
 
 /// Takes notes that were excluded after they were indexed out of the graph,
 /// before anything reads it: the generators, and the search index built from it.
+/// Returns whether any excluded notes were removed.
 fn forget_excluded(
     project: &Project,
     graph: &mut Graph,
     yaml: &str,
     exclusions: &Exclusions,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<bool, Box<dyn Error>> {
     let excluded = excluded_notes(graph, exclusions)?;
     if !excluded.is_empty() {
         eprintln!(
@@ -264,8 +268,9 @@ fn forget_excluded(
             &project.config.type_defaults(),
             &IndexOptions::default(),
         )?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Why no search could find a candidate, if none could. This alone decides
@@ -607,6 +612,7 @@ fn judge(
             let mut reported = 0.0;
             for assignment in &routes.assignments {
                 let judge = assignment.judge.as_ref();
+                require_budget_rates(judge.id(), config, plan.budget_usd)?;
                 let is_general_classifier = routes.chosen == Some(judge.id())
                     && judge.min_confidence().is_some()
                     && routes.fallback.is_some();
@@ -618,6 +624,7 @@ fn judge(
                     if !fallthrough.is_empty()
                         && let Some(fallback) = routes.fallback.as_deref()
                     {
+                        require_budget_rates(fallback.id(), config, plan.budget_usd)?;
                         println!(
                             "  routed {} uncertain pairs to {} ({})",
                             fallthrough.len(),
@@ -766,6 +773,20 @@ fn print_batches(
     Ok(())
 }
 
+fn require_budget_rates(
+    id: JudgeId,
+    config: &JudgeConfig,
+    budget_usd: Option<f64>,
+) -> Result<(), Box<dyn Error>> {
+    if budget_usd.is_some() && id == JudgeId::AgyCli && config.agy.rates.is_none() {
+        return Err(
+            "--budget-usd requires `[judge.agy].rates` in .kbx/kbx.toml because agy-cli does not report USD cost"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// `kbx suggest --types`: deterministic zero-cost class proposals for untyped
 /// notes using neighbor edges, folder priors, and local vector/search kNN, with
 /// optional batched judge confirmation. Stored in `.kbx/graph.sqlite` without
@@ -783,20 +804,28 @@ fn run_types(
     }
     let idle = nothing_to_search(project, graph, exclusions)?;
     let search: Option<Box<dyn Search>> = match (idle, project.config.backend()) {
-        (None, SearchBackend::Builtin) => builtin::backend(
+        (None, SearchBackend::Builtin) => match builtin::backend(
             project,
             graph,
             true,
             options.dry_run,
             options.embed,
             options.embed_minutes,
-        )
-        .ok()
-        .map(|(s, _)| s),
+        ) {
+            Ok((s, _)) => Some(s),
+            Err(error) => {
+                eprintln!("warning: built-in search unavailable for --types: {error}");
+                None
+            }
+        },
         (None, SearchBackend::Qmd) => {
-            qmd_backend(project, graph, true, options.dry_run, options.embed)
-                .ok()
-                .map(|(s, _)| s)
+            match qmd_backend(project, graph, true, options.dry_run, options.embed) {
+                Ok((s, _)) => Some(s),
+                Err(error) => {
+                    eprintln!("warning: qmd search unavailable for --types: {error}");
+                    None
+                }
+            }
         }
         _ => None,
     };
@@ -817,15 +846,21 @@ fn run_types(
     )?;
 
     if !options.dry_run && options.judge != Judge::None && !proposals.is_empty() {
-        let (candidates, pinned, named) = eligible(options.judge, &project.config.judge, project);
-        let overrides = &project.config.judge.overrides;
+        let config = &project.config.judge;
+        let (candidates, pinned, named) = eligible(options.judge, config, project);
+        let overrides = &config.overrides;
         let rt = runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let selection = rt.block_on(first_ready(candidates, None));
+        let selection = rt.block_on(first_ready(candidates, options.budget_usd));
+        let mut spent_usd = selection.probes_usd;
         let chosen_id = selection.chosen.as_ref().map(|j| j.id());
         if let Some(chosen) = selection.chosen {
-            let report = rt.block_on(confirm_type_proposals(
+            if let Err(error) = require_budget_rates(chosen.id(), config, options.budget_usd) {
+                store_type_proposals(graph, &proposals)?;
+                return Err(error);
+            }
+            match rt.block_on(confirm_type_proposals_budgeted(
                 chosen.as_ref(),
                 graph,
                 &project.vault,
@@ -834,23 +869,48 @@ fn run_types(
                 ontology,
                 &mut proposals,
                 false,
-            ))?;
-            if report.pinned > 0 {
-                eprintln!(
-                    "note: {} type proposals kept from {} by judge.overrides",
-                    report.pinned,
-                    chosen.id()
-                );
+                options.budget_usd,
+                &mut spent_usd,
+            )) {
+                Ok(report) => {
+                    if report.pinned > 0 {
+                        eprintln!(
+                            "note: {} type proposals kept from {} by judge.overrides",
+                            report.pinned,
+                            chosen.id()
+                        );
+                    }
+                    if report.halted
+                        && let Some(budget) = options.budget_usd
+                    {
+                        println!(
+                            "budget reached during type confirmation: spent ~${spent_usd:.4} of ${budget:.4}"
+                        );
+                    }
+                    if report.confirmed > 0 || report.pinned == 0 {
+                        println!(
+                            "confirmed {} type proposals with {} ({})",
+                            report.confirmed,
+                            chosen.id(),
+                            chosen.model()
+                        );
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "warning: type confirmation with {} failed ({error}); keeping deterministic proposals",
+                        chosen.id()
+                    );
+                }
             }
-            if report.confirmed > 0 || report.pinned == 0 {
-                println!(
-                    "confirmed {} type proposals with {} ({})",
-                    report.confirmed,
-                    chosen.id(),
-                    chosen.model()
-                );
-            }
+        } else if selection.halted
+            && let Some(budget) = options.budget_usd
+        {
+            println!(
+                "budget reached before type confirmation: spent ${spent_usd:.4} of ${budget:.4}"
+            );
         } else if named.is_some() {
+            store_type_proposals(graph, &proposals)?;
             return Err("the requested judge backend is not ready".into());
         }
 
@@ -861,7 +921,12 @@ fn run_types(
             if rt.block_on(pinned_judge.available()) != Availability::Ready {
                 continue;
             }
-            let report = rt.block_on(confirm_type_proposals(
+            if let Err(error) = require_budget_rates(pinned_judge.id(), config, options.budget_usd)
+            {
+                store_type_proposals(graph, &proposals)?;
+                return Err(error);
+            }
+            match rt.block_on(confirm_type_proposals_budgeted(
                 pinned_judge.as_ref(),
                 graph,
                 &project.vault,
@@ -870,14 +935,25 @@ fn run_types(
                 ontology,
                 &mut proposals,
                 true,
-            ))?;
-            if report.confirmed > 0 {
-                println!(
-                    "confirmed {} type proposals with {} ({})",
-                    report.confirmed,
-                    pinned_judge.id(),
-                    pinned_judge.model()
-                );
+                options.budget_usd,
+                &mut spent_usd,
+            )) {
+                Ok(report) => {
+                    if report.confirmed > 0 {
+                        println!(
+                            "confirmed {} type proposals with {} ({})",
+                            report.confirmed,
+                            pinned_judge.id(),
+                            pinned_judge.model()
+                        );
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "warning: type confirmation with {} failed ({error}); keeping deterministic proposals",
+                        pinned_judge.id()
+                    );
+                }
             }
         }
     }

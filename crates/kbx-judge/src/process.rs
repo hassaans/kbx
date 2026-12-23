@@ -63,6 +63,14 @@ impl Workspace {
     pub fn schema_file(&self) -> PathBuf {
         self.dir.path().join("schema.json")
     }
+
+    /// Writes an auxiliary config/settings file beside `empty/` (never inside
+    /// `cwd`, which stays empty) and returns its path.
+    pub fn write_file(&self, name: &str, contents: &str) -> io::Result<PathBuf> {
+        let path = self.dir.path().join(name);
+        fs::write(&path, contents)?;
+        Ok(path)
+    }
 }
 
 /// Runs `program` in `cwd`, feeding it `input`. Killed if it runs over.

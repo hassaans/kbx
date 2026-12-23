@@ -7,16 +7,19 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kbx_core::Graph;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::cache::hex;
 use crate::embed::{EmbedError, Embedder};
 use crate::search::{Hit, Query, Search, SearchError};
+
+/// How long SQLite waits on a concurrent writer before returning `SQLITE_BUSY`.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bumped when a row's meaning changes. A file of any other version is rebuilt.
 const VERSION: i64 = 1;
@@ -83,13 +86,22 @@ pub struct SearchIndex {
 }
 
 impl SearchIndex {
-    /// Opens the index at `path`. A file that can't be read is replaced.
+    /// Opens the index at `path`. A corrupt or non-SQLite file is replaced;
+    /// transient errors such as `SQLITE_BUSY` or permission errors are
+    /// propagated so concurrent processes never wipe existing embeddings.
     pub fn open(path: &Path) -> rusqlite::Result<SearchIndex> {
-        let connection = prepare(path).or_else(|error| {
-            warn!("{}: {error}; starting again", path.display());
-            let _ = fs::remove_file(path);
-            prepare(path)
-        })?;
+        let connection = match prepare(path) {
+            Ok(connection) => connection,
+            Err(error) if is_corrupt(&error) => {
+                warn!(
+                    "{}: {error}; rebuilding corrupt search index",
+                    path.display()
+                );
+                remove_sqlite_files(path);
+                prepare(path)?
+            }
+            Err(error) => return Err(error),
+        };
         Ok(SearchIndex { connection })
     }
 
@@ -97,6 +109,7 @@ impl SearchIndex {
     pub fn open_read_only(path: &Path) -> Option<SearchIndex> {
         let connection =
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+        let _ = connection.busy_timeout(BUSY_TIMEOUT);
         let version = connection.query_row("PRAGMA user_version", [], |row| row.get(0));
         (version.ok() == Some(VERSION)).then_some(SearchIndex { connection })
     }
@@ -368,16 +381,39 @@ impl SearchIndex {
     }
 }
 
+fn is_corrupt(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
+}
+
+fn remove_sqlite_files(path: &Path) {
+    let _ = fs::remove_file(path);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = fs::remove_file(sidecar);
+    }
+}
+
 fn prepare(path: &Path) -> rusqlite::Result<Connection> {
     let connection = Connection::open(path)?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version != VERSION {
+        connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.execute_batch(
             "DROP TABLE IF EXISTS texts; DROP TABLE IF EXISTS terms; DROP TABLE IF EXISTS meta;",
         )?;
+        connection.execute_batch(SCHEMA)?;
+        connection.pragma_update(None, "user_version", VERSION)?;
+    } else {
+        let mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            connection.pragma_update(None, "journal_mode", "WAL")?;
+        }
     }
-    connection.execute_batch(SCHEMA)?;
-    connection.pragma_update(None, "user_version", VERSION)?;
     Ok(connection)
 }
 

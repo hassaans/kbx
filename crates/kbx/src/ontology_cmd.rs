@@ -124,6 +124,14 @@ fn run_infer(
     } else {
         output.unwrap_or_else(|| project.ontology.with_file_name("ontology.proposed.yaml"))
     };
+    let backup = if apply && dest.exists() {
+        let bak = dest.with_file_name("ontology.yaml.bak");
+        let prev = fs::read(&dest)?;
+        write_ontology_file(&bak, &prev)?;
+        Some(bak)
+    } else {
+        None
+    };
     write_ontology_file(&dest, final_yaml.as_bytes())?;
 
     let display_dest = dest.strip_prefix(&project.vault).unwrap_or(&dest).display();
@@ -134,6 +142,10 @@ fn run_infer(
         inferred.summary.total_notes,
         inferred.min_count
     );
+    if let Some(bak) = backup {
+        let display_bak = bak.strip_prefix(&project.vault).unwrap_or(&bak).display();
+        println!("backed up previous ontology to {display_bak}");
+    }
     if apply {
         println!("applied to {display_dest}");
     } else {
@@ -241,9 +253,11 @@ fn run_diff(
 }
 
 fn print_health_text(health: &OntologyHealth) {
+    let typed = health
+        .known_class_notes
+        .saturating_sub(health.default_note_class_count);
     println!(
-        "class coverage: {}/{} notes ({:.1}%), {} default Note, {} unknown",
-        health.known_class_notes,
+        "class coverage: {typed}/{} typed notes ({:.1}%), {} default Note, {} unknown",
         health.total_notes,
         health.coverage_pct,
         health.default_note_class_count,

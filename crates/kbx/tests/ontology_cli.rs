@@ -251,7 +251,10 @@ judge:
     drop(db);
 
     let text = vault.ok(&["ontology", "health"]);
-    assert!(text.contains("class coverage: 5/6 notes"), "{text}");
+    assert!(
+        text.contains("class coverage: 4/6 typed notes (66.7%)"),
+        "{text}"
+    );
     assert!(text.contains("alien_widget: 1"), "{text}");
     assert!(text.contains("acyclic violations: 1"), "{text}");
     assert!(text.contains("disjoint violations: 1"), "{text}");

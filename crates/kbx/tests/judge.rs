@@ -566,12 +566,16 @@ mod batches {
             args[at.unwrap_or_else(|| panic!("no {flag} in {args:?}")) + 1]
         };
         assert_eq!(args[0], "-p");
+        assert!(args.contains(&"--safe-mode"), "{args:?}");
+        assert!(args.contains(&"--disable-slash-commands"), "{args:?}");
+        assert!(args.contains(&"--strict-mcp-config"), "{args:?}");
+        assert_eq!(after("--tools"), "");
         assert_eq!(after("--output-format"), "json");
         assert_eq!(after("--model"), "haiku");
         assert_eq!(after("--max-turns"), "1");
         assert_eq!(after("--permission-mode"), "dontAsk");
         assert_eq!(after("--permission-prompts"), "none");
-        assert_eq!(after("--setting-sources"), "user");
+        assert!(!args.contains(&"--setting-sources"), "{args:?}");
         assert!(args.contains(&"--no-session-persistence"));
         assert!(!args.contains(&"--bare"));
         let schema: Value = serde_json::from_str(after("--json-schema")).unwrap();
@@ -648,13 +652,39 @@ mod batches {
             "exec",
             "--json",
             "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--no-subagents",
             "--skip-git-repo-check",
             "-",
         ] {
             assert!(args.contains(&flag), "{flag} missing from {args:?}");
         }
+        assert!(
+            !args.contains(&"--sandbox"),
+            "codex must not pass --sandbox (conflicts with nested Seatbelt): {args:?}"
+        );
+        let disabled: Vec<_> = args
+            .windows(2)
+            .filter(|w| w[0] == "--disable")
+            .map(|w| w[1])
+            .collect();
+        for feat in [
+            "hooks",
+            "shell_tool",
+            "unified_exec",
+            "apps",
+            "plugins",
+            "view_image",
+            "browser_use",
+            "computer_use",
+        ] {
+            assert!(
+                disabled.contains(&feat),
+                "{feat} not disabled: {disabled:?}"
+            );
+        }
         let after = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
-        assert_eq!(after("--sandbox"), "read-only");
         assert_eq!(after("--model"), "gpt-6-luna");
         assert!(after("--output-schema").ends_with("schema.json"));
         assert!(after("-C").ends_with("empty"));
@@ -1904,9 +1934,14 @@ mod agy {
         let args = read("agy.args");
         let args_vec: Vec<_> = args.lines().collect();
         let after = |flag: &str| args_vec[args_vec.iter().position(|a| *a == flag).unwrap() + 1];
+        assert!(args_vec.contains(&"--no-server"), "{args_vec:?}");
         assert_eq!(after("--input-format"), "stream-json");
         assert_eq!(after("--output-format"), "stream-json");
         assert!(args_vec.contains(&"--disable-slash-commands"));
+        assert!(
+            after("--settings").ends_with("agy-settings.json"),
+            "{args_vec:?}"
+        );
         assert_eq!(after("--model"), "gemini-helium-medium");
         assert!(after("--json-schema").ends_with("schema.json"));
         assert!(read("agy.cwd").trim().ends_with("empty"));
@@ -2076,5 +2111,17 @@ mod agy {
             .unwrap();
         assert_eq!(count as usize, verdicts.len());
         assert_eq!(backend, "agy-cli");
+    }
+
+    #[test]
+    fn agy_budget_usd_without_rates_is_refused() {
+        let vault = indexed();
+        logged_in_agy(&vault.path);
+        let mut args = vec!["suggest", "--judge", "agy-cli", "--budget-usd", "0.50"];
+        args.extend(NARROW);
+        let output = vault.kbx(&args);
+        assert!(!output.status.success());
+        let err = stderr(&output);
+        assert!(err.contains("[judge.agy].rates"), "{err}");
     }
 }

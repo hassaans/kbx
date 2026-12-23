@@ -44,7 +44,7 @@ pub use classifier::{
     ClassifierJudge, ClassifierModel, DEFAULT_L2, DEFAULT_MIN_CONFIDENCE, TrainingExample,
     TrainingMetrics, cosine_between, extract_features, load_note_vectors, train_classifier,
 };
-pub use classify::{TypeConfirmReport, confirm_type_proposals};
+pub use classify::{TypeConfirmReport, confirm_type_proposals, confirm_type_proposals_budgeted};
 pub use claude::ClaudeCli;
 pub use codex::CodexCli;
 pub use llama_server::LlamaServer;

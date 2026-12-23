@@ -1,10 +1,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row};
 
 use crate::path::without_verbatim_prefix;
+
+/// How long SQLite waits on a concurrent writer before returning `SQLITE_BUSY`.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The §4 schema, plus two tables it has no room for:
 ///
@@ -36,7 +39,7 @@ use crate::path::without_verbatim_prefix;
 /// origin `kbx`. It goes when the note states the relation (`docs/review.md`).
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, id TEXT UNIQUE, type TEXT, title TEXT,
-    content_hash TEXT, fm_hash TEXT, mtime INTEGER, scope TEXT, indexed_at INTEGER);
+    content_hash TEXT, fm_hash TEXT, mtime INTEGER, mtime_ns INTEGER, size INTEGER, scope TEXT, indexed_at INTEGER);
 CREATE TABLE IF NOT EXISTS aliases (alias TEXT, id TEXT, PRIMARY KEY(alias, id));
 CREATE TABLE IF NOT EXISTS sections (key TEXT PRIMARY KEY, id TEXT, heading_path TEXT, block_id TEXT,
     start_line INTEGER, end_line INTEGER, text_hash TEXT, tokens INTEGER);
@@ -128,8 +131,10 @@ impl Graph {
     /// Opens the database in WAL mode, creating it and its tables if needed.
     pub fn open(path: &Path) -> rusqlite::Result<Graph> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
+        add_file_stat_columns(&conn)?;
         add_candidate_columns(&conn)?;
         add_kbx_origin(&conn)?;
         add_held_column(&conn)?;
@@ -138,20 +143,13 @@ impl Graph {
         Ok(Graph { conn })
     }
 
-    /// Opens an existing database for reading, changing nothing on disk.
-    ///
-    /// A plain read-only connection to a WAL database leaves `-wal` and `-shm`
-    /// files behind, so without a WAL to read the file is opened as immutable,
-    /// which creates neither. With one, a writer may have rows there that the
-    /// main file lacks, and both sidecars are already in place.
+    /// Opens an existing database for reading, refusing writes while remaining
+    /// safe alongside concurrent WAL writers (such as a background daemon).
     pub fn open_read_only(path: &Path) -> rusqlite::Result<Graph> {
-        let mut wal = path.as_os_str().to_os_string();
-        wal.push("-wal");
-        let live = fs::metadata(PathBuf::from(wal)).is_ok_and(|file| file.len() > 0);
-        let query = if live { "mode=ro" } else { "immutable=1" };
-        let uri = format!("{}?{query}", file_uri(path));
+        let uri = format!("{}?mode=ro", file_uri(path));
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
         let conn = Connection::open_with_flags(uri, flags)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         // Opening is lazy: fail here, not at the first query, if it's no database.
         conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))?;
         Ok(Graph { conn })
@@ -299,6 +297,20 @@ fn add_kbx_origin(conn: &Connection) -> rusqlite::Result<()> {
          CREATE INDEX edges_dst ON edges(dst);
          COMMIT;",
     )
+}
+
+/// Upgrades `files` with `mtime_ns` and `size` for the incremental stat fast path.
+fn add_file_stat_columns(conn: &Connection) -> rusqlite::Result<()> {
+    let mut statement = conn.prepare("SELECT name FROM pragma_table_info('files')")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let columns = rows.collect::<rusqlite::Result<HashSet<String>>>()?;
+    if !columns.contains("mtime_ns") {
+        conn.execute_batch("ALTER TABLE files ADD COLUMN mtime_ns INTEGER")?;
+    }
+    if !columns.contains("size") {
+        conn.execute_batch("ALTER TABLE files ADD COLUMN size INTEGER")?;
+    }
+    Ok(())
 }
 
 /// Upgrades `locks` from before `held`: every lock until then is in a note.

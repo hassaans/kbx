@@ -341,14 +341,18 @@ fn a_generator_asked_for_by_name_must_work() {
     assert!(candidates(&vault).is_empty(), "a failed run stores nothing");
 }
 
-/// Every file in a folder: its bytes and when it last changed.
+/// Every file in a folder: its bytes and when it last changed (ignoring
+/// transient empty SQLite `-wal`/`-shm` sidecars from read-only WAL opens).
 fn snapshot(dir: &Path) -> BTreeMap<String, (Vec<u8>, SystemTime)> {
     let entries = fs::read_dir(dir).unwrap().map(Result::unwrap);
     entries
-        .map(|entry| {
+        .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with("-wal") || name.ends_with("-shm") {
+                return None;
+            }
             let modified = entry.metadata().unwrap().modified().unwrap();
-            (name, (fs::read(entry.path()).unwrap(), modified))
+            Some((name, (fs::read(entry.path()).unwrap(), modified)))
         })
         .collect()
 }
