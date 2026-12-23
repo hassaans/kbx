@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
 
-use crate::ledger::quote;
+use crate::ledger::{quote, quote_text};
 use crate::process::{
     BATCH_TIMEOUT, Finished, PROBE_TIMEOUT, RunError, STDERR_ONLY, Workspace, brief,
     means_logged_out, run,
@@ -220,6 +220,17 @@ impl Judge for ClaudeCli {
         user: &str,
         schema: &str,
     ) -> Result<Value, JudgeError> {
+        self.complete_json_billed(system, user, schema)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    async fn complete_json_billed(
+        &self,
+        system: &str,
+        user: &str,
+        schema: &str,
+    ) -> Result<(Value, Option<f64>), JudgeError> {
         let program = program()?;
         let workspace = Workspace::new(system, schema)
             .map_err(|error| JudgeError::Failed(ID, error.to_string()))?;
@@ -244,13 +255,19 @@ impl Judge for ClaudeCli {
             }
             error.billed(reported_cost(&finished))
         })?;
-        response
-            .structured_output
-            .ok_or_else(|| JudgeError::Malformed(ID, "no structured_output".to_string()))
+        let cost_usd = response.total_cost_usd;
+        let value = response.structured_output.ok_or_else(|| {
+            JudgeError::Malformed(ID, "no structured_output".to_string()).billed(cost_usd)
+        })?;
+        Ok((value, cost_usd))
     }
 
     fn quote(&self, batch: &[CandidateView], ctx: &JudgeContext) -> f64 {
         quote(&self.rates, batch, ctx)
+    }
+
+    fn quote_json(&self, system: &str, user: &str, schema: &str, output_tokens: i64) -> f64 {
+        quote_text(&self.rates, system, user, schema, output_tokens)
     }
 
     fn probe_quote(&self) -> f64 {

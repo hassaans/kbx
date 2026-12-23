@@ -14,6 +14,20 @@ pub(crate) fn quote(rates: &Rates, batch: &[CandidateView], ctx: &JudgeContext) 
     rates.price(input, 0, batch.len() as i64 * OUTPUT_TOKENS_PER_PAIR)
 }
 
+/// Estimates the uncached USD cost of a structured JSON completion from its
+/// actual system prompt, user payload, JSON schema, and expected output tokens.
+pub(crate) fn quote_text(
+    rates: &Rates,
+    system: &str,
+    user: &str,
+    schema: &str,
+    output_tokens: i64,
+) -> f64 {
+    let input_chars = system.len() + user.len() + schema.len();
+    let input = input_chars.div_ceil(CHARS_PER_TOKEN).max(1) as i64;
+    rates.price(input, 0, output_tokens.max(0))
+}
+
 /// What a run has spent, and whether it may spend more.
 ///
 /// A call's cost is only known once it's made, so a limit has to go by a
