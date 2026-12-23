@@ -260,6 +260,7 @@ jobs:
         with:
           name: binary-${{ matrix.package || matrix.asset }}
           path: staged/*
+          retention-days: 1
           if-no-files-found: error
 
   # On Linux, so the tarballs keep the binaries' exec bit.
@@ -319,6 +320,7 @@ jobs:
         with:
           name: npm-tarballs
           path: dist/*.tgz
+          retention-days: 1
           if-no-files-found: error
 
   # Catches a crate that can't be published before anything goes out, because
