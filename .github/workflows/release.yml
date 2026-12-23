@@ -93,7 +93,7 @@ jobs:
             runs-on: [self-hosted, macos, teammesh-macos]
             package: kbx-darwin-arm64
             builder: cargo
-            run_tests: "true"
+            run_tests: native
           - target: x86_64-apple-darwin
             os: macos
             runs-on: [self-hosted, macos, teammesh-macos]
@@ -108,14 +108,14 @@ jobs:
             package: kbx-linux-x64-gnu
             builder: zigbuild
             zig_target: x86_64-unknown-linux-gnu.2.35
-            run_tests: "false"
+            run_tests: native
           - target: aarch64-unknown-linux-gnu
             os: linux
             runs-on: [self-hosted, linux, teammesh-linux]
             package: kbx-linux-arm64-gnu
             builder: zigbuild
             zig_target: aarch64-unknown-linux-gnu.2.35
-            run_tests: "true"
+            run_tests: native
           - target: x86_64-unknown-linux-musl
             os: linux
             runs-on: [self-hosted, linux, teammesh-linux]
@@ -219,9 +219,16 @@ jobs:
       - name: Run release tests on native-capable targets
         shell: bash
         run: |
+          host_arch="$(uname -m)"
+          case "$host_arch" in
+            arm64) host_arch="aarch64" ;;
+            amd64) host_arch="x86_64" ;;
+          esac
           can_run=0
-          if [ "${{ matrix.run_tests }}" = "true" ]; then
-            can_run=1
+          if [ "${{ matrix.run_tests }}" = "native" ]; then
+            case "${{ matrix.target }}" in
+              "${host_arch}"-*) can_run=1 ;;
+            esac
           elif [ "${{ matrix.run_tests }}" = "rosetta" ] && arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
             can_run=1
           fi
@@ -235,7 +242,7 @@ jobs:
             KBX_BINARY="${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release/kbx${{ matrix.extension }}" \
               node --test "npm/test/*.test.js"
           else
-            echo "Skipping native test execution for cross-compiled target ${{ matrix.target }}."
+            echo "Skipping native test execution for cross-compiled target ${{ matrix.target }} on ${host_arch}."
           fi
       - name: Sign macOS binary with hardened runtime (when identity is configured)
         if: matrix.os == 'macos'
