@@ -66,7 +66,17 @@ pub struct Tally {
 /// The backend called `id`, set up from `kbx.toml` and the environment. Probes
 /// are cached in the vault at `vault`, if there is one.
 pub fn backend(id: JudgeId, config: &JudgeConfig, vault: Option<&Path>) -> Box<dyn Judge> {
-    build(id, None, config, vault)
+    build(id, None, config, vault, None)
+}
+
+/// As [`backend`], storing probe cache inside `state_dir` instead of `<vault>/.kbx/`.
+pub fn backend_in_state(
+    id: JudgeId,
+    config: &JudgeConfig,
+    vault: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> Box<dyn Judge> {
+    build(id, None, config, vault, state_dir)
 }
 
 /// [`backend`], asking for `model` whatever the environment and `kbx.toml` say
@@ -78,7 +88,18 @@ pub fn backend_with_model(
     config: &JudgeConfig,
     vault: Option<&Path>,
 ) -> Box<dyn Judge> {
-    build(id, Some(model), config, vault)
+    build(id, Some(model), config, vault, None)
+}
+
+/// As [`backend_with_model`], storing probe cache inside `state_dir`.
+pub fn backend_with_model_in_state(
+    id: JudgeId,
+    model: &str,
+    config: &JudgeConfig,
+    vault: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> Box<dyn Judge> {
+    build(id, Some(model), config, vault, state_dir)
 }
 
 fn build(
@@ -86,8 +107,12 @@ fn build(
     named: Option<&str>,
     config: &JudgeConfig,
     vault: Option<&Path>,
+    state_dir: Option<&Path>,
 ) -> Box<dyn Judge> {
-    let cache = ProbeCache::new(vault);
+    let cache = match state_dir {
+        Some(dir) => ProbeCache::in_state_dir(Some(dir)),
+        None => ProbeCache::new(vault),
+    };
     let model = |variable: &str, backend: &JudgeBackend, default: &str| match named {
         Some(model) => model.to_string(),
         None => model(variable, backend, default),
@@ -145,14 +170,33 @@ fn build(
 
 /// Every backend in `judge.order` that this build has.
 pub fn backends(config: &JudgeConfig, vault: Option<&Path>) -> Vec<Box<dyn Judge>> {
+    backends_in_state(config, vault, None)
+}
+
+/// As [`backends`], storing probe cache inside `state_dir`.
+pub fn backends_in_state(
+    config: &JudgeConfig,
+    vault: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> Vec<Box<dyn Judge>> {
     let ids = config.order.iter().filter_map(|name| JudgeId::parse(name));
-    ids.map(|id| backend(id, config, vault)).collect()
+    ids.map(|id| backend_in_state(id, config, vault, state_dir))
+        .collect()
 }
 
 /// The backends `[judge.overrides]` names, once each. `none` isn't one: it
 /// keeps a folder from every judge. Any other name this build doesn't know
 /// keeps it from every judge too, which is the safe reading of a typo.
 pub fn pinned_backends(config: &JudgeConfig, vault: Option<&Path>) -> Vec<Box<dyn Judge>> {
+    pinned_backends_in_state(config, vault, None)
+}
+
+/// As [`pinned_backends`], storing probe cache inside `state_dir`.
+pub fn pinned_backends_in_state(
+    config: &JudgeConfig,
+    vault: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> Vec<Box<dyn Judge>> {
     let mut ids = Vec::new();
     for name in config.overrides.values() {
         match JudgeId::parse(name) {
@@ -162,7 +206,7 @@ pub fn pinned_backends(config: &JudgeConfig, vault: Option<&Path>) -> Vec<Box<dy
         }
     }
     ids.into_iter()
-        .map(|id| backend(id, config, vault))
+        .map(|id| backend_in_state(id, config, vault, state_dir))
         .collect()
 }
 

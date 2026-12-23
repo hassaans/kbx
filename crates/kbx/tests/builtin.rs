@@ -285,6 +285,9 @@ fn a_dry_run_reports_the_vectors_of_the_index_there_is() {
 #[test]
 fn a_dry_run_writes_no_index_and_says_what_is_missing() {
     let vault = vault(FakePath::empty());
+    // `kbx index` builds the keyword search index; remove it to verify
+    // `--dry-run` never creates one on disk.
+    let _ = fs::remove_file(vault.root().join(INDEX));
     let output = with_model(&vault, &["suggest", "--judge", "none", "--dry-run"]);
     let log = stderr(&output);
     assert!(output.status.success(), "{log}");
@@ -313,6 +316,9 @@ fn a_dry_run_searches_the_index_there_is() {
 #[test]
 fn a_generator_list_without_knn_builds_no_index() {
     let vault = vault(FakePath::empty());
+    // `kbx index` builds the keyword search index; remove it to verify
+    // non-kNN generators never recreate it.
+    let _ = fs::remove_file(vault.root().join(INDEX));
     let args = [
         "suggest",
         "--judge",

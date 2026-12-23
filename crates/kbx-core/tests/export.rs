@@ -53,6 +53,7 @@ fn review(src: &str, decision: &str, decided_at: i64) -> Review {
         reason: Some(format!("{decision}ed\nfor \"reasons\"")),
         strikes: (decision == "reject") as i64,
         decided_at: Some(decided_at),
+        reviewer: None,
     }
 }
 

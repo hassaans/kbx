@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use kbx_core::Graph;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
@@ -67,6 +68,88 @@ pub struct Synced {
     pub unembedded: usize,
 }
 
+/// What mode [`BuiltinSearch::search_rich`] uses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    /// Keyword BM25 + phrase/AND + title/path/heading boost (zero model load).
+    #[default]
+    Keyword,
+    /// Combines keyword signals with semantic vector similarity when vectors
+    /// and a local embedder are available (falls back to keyword otherwise).
+    Hybrid,
+}
+
+/// Filters and ranking options for [`BuiltinSearch::search_rich`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// Maximum hits to return (default 10).
+    pub limit: usize,
+    /// Optional vault-relative path prefix filter (e.g. `"docs"` or `"specs/auth"`).
+    pub path_prefix: Option<String>,
+    /// Optional ontology class filter (case-insensitive).
+    pub class: Option<String>,
+    /// Optional top-level scope filter.
+    pub scope: Option<String>,
+    /// Keyword-first or hybrid ranking.
+    pub mode: SearchMode,
+}
+
+impl Default for SearchOptions {
+    fn default() -> SearchOptions {
+        SearchOptions {
+            limit: 10,
+            path_prefix: None,
+            class: None,
+            scope: None,
+            mode: SearchMode::Keyword,
+        }
+    }
+}
+
+/// One rich search result with path, title, class, section lines, snippet, and score.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RichHit {
+    pub note_id: String,
+    pub path: String,
+    pub title: String,
+    #[serde(rename = "type")]
+    pub class: String,
+    pub section: String,
+    pub heading_path: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub snippet: String,
+    pub score: f64,
+}
+
+/// Statistics describing the loaded [`BuiltinSearch`] index.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchStats {
+    pub total_notes: usize,
+    pub embedded_sections: usize,
+    pub total_sections: usize,
+}
+
+/// Note metadata cached in [`BuiltinSearch`] for filtering and title/path boosts.
+struct NoteMeta {
+    path: String,
+    class: String,
+    title: String,
+    scope: Option<String>,
+    aliases: Vec<String>,
+    first_section: Option<String>,
+}
+
+/// Section metadata cached in [`BuiltinSearch`] for line ranges, heading boost,
+/// and snippet lookup.
+struct SectionMeta {
+    heading_path: String,
+    start_line: usize,
+    end_line: usize,
+    text_id: Option<i64>,
+}
+
 /// Where a section is.
 struct Place {
     note: String,
@@ -74,6 +157,7 @@ struct Place {
     path: String,
     /// The `content_hash` of the file as the graph read it.
     file_hash: String,
+    heading_path: String,
     start: usize,
     end: usize,
     text_hash: String,
@@ -354,8 +438,27 @@ impl SearchIndex {
 
         let mut sections: HashMap<i64, Vec<(String, String)>> = HashMap::new();
         let mut notes: HashMap<String, Vec<i64>> = HashMap::new();
-        for place in places(g)? {
-            if let Some(&id) = ids.get(&place.text_hash) {
+        let mut section_meta: HashMap<(String, String), SectionMeta> = HashMap::new();
+        let mut note_meta = load_note_meta(g)?;
+        let all_places = places(g)?;
+        let total_sections = all_places.len();
+        for place in all_places {
+            let text_id = ids.get(&place.text_hash).copied();
+            if let Some(meta) = note_meta.get_mut(&place.note)
+                && meta.first_section.is_none()
+            {
+                meta.first_section = Some(place.key.clone());
+            }
+            section_meta.insert(
+                (place.note.clone(), place.key.clone()),
+                SectionMeta {
+                    heading_path: place.heading_path,
+                    start_line: place.start,
+                    end_line: place.end,
+                    text_id,
+                },
+            );
+            if let Some(id) = text_id {
                 sections
                     .entry(id)
                     .or_default()
@@ -372,6 +475,9 @@ impl SearchIndex {
             connection: self.connection,
             sections,
             notes,
+            note_meta,
+            section_meta,
+            total_sections,
             vectors,
             width,
             rows_of,
@@ -430,8 +536,8 @@ pub enum SyncError {
 
 fn places(g: &Graph) -> rusqlite::Result<Vec<Place>> {
     let mut statement = g.connection().prepare(
-        "SELECT sections.id, sections.key, files.path, files.content_hash, sections.start_line,
-                sections.end_line, sections.text_hash
+        "SELECT sections.id, sections.key, files.path, files.content_hash, sections.heading_path,
+                sections.start_line, sections.end_line, sections.text_hash
          FROM sections JOIN files ON files.id = sections.id
          ORDER BY sections.id, sections.start_line",
     )?;
@@ -441,12 +547,48 @@ fn places(g: &Graph) -> rusqlite::Result<Vec<Place>> {
             key: row.get(1)?,
             path: row.get(2)?,
             file_hash: row.get(3)?,
-            start: row.get::<_, i64>(4)? as usize,
-            end: row.get::<_, i64>(5)? as usize,
-            text_hash: row.get(6)?,
+            heading_path: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            start: row.get::<_, i64>(5)? as usize,
+            end: row.get::<_, i64>(6)? as usize,
+            text_hash: row.get(7)?,
         })
     })?;
     rows.collect()
+}
+
+fn load_note_meta(g: &Graph) -> rusqlite::Result<HashMap<String, NoteMeta>> {
+    let mut map = HashMap::new();
+    let mut stmt = g
+        .connection()
+        .prepare("SELECT id, path, type, title, scope FROM files")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            NoteMeta {
+                path: row.get(1)?,
+                class: row.get(2)?,
+                title: row.get(3)?,
+                scope: row.get(4)?,
+                aliases: Vec::new(),
+                first_section: None,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (id, meta) = row?;
+        map.insert(id, meta);
+    }
+    let mut alias_stmt = g.connection().prepare("SELECT id, alias FROM aliases")?;
+    let alias_rows = alias_stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in alias_rows {
+        let (id, alias) = row?;
+        if let Some(meta) = map.get_mut(&id) {
+            meta.aliases.push(alias);
+        }
+    }
+    Ok(map)
 }
 
 /// Lines `start` to `end`, 1-based and inclusive, as one line.
@@ -489,6 +631,11 @@ pub struct BuiltinSearch {
     sections: HashMap<i64, Vec<(String, String)>>,
     /// Each note's texts.
     notes: HashMap<String, Vec<i64>>,
+    /// Note metadata for filtering, title/path boosts, and rich hits.
+    note_meta: HashMap<String, NoteMeta>,
+    /// Section metadata keyed by `(note_id, section_key)`.
+    section_meta: HashMap<(String, String), SectionMeta>,
+    total_sections: usize,
     /// Every vector, one after another.
     vectors: Vec<f32>,
     width: usize,
@@ -500,6 +647,289 @@ pub struct BuiltinSearch {
 }
 
 impl BuiltinSearch {
+    /// Whether this loaded search index holds at least one embedding vector.
+    pub fn has_vectors(&self) -> bool {
+        !self.rows_of.is_empty() && self.width > 0
+    }
+
+    /// Summary counts of notes and embedded/total sections.
+    pub fn stats(&self) -> SearchStats {
+        SearchStats {
+            total_notes: self.note_meta.len(),
+            embedded_sections: self.rows_of.len(),
+            total_sections: self.total_sections,
+        }
+    }
+
+    /// SQLite `PRAGMA data_version` of the open `search-index.sqlite` handle,
+    /// allowing resident servers to detect concurrent updates without reloading.
+    pub fn data_version(&self) -> rusqlite::Result<i64> {
+        self.connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+    }
+
+    /// Rich user/agent search with quoted phrases, all-term AND boost,
+    /// title/path/heading/alias boost, optional filters, contextual snippets,
+    /// and optional hybrid vector fusion.
+    pub fn search_rich(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Result<(Vec<RichHit>, SearchMode), SearchError> {
+        self.search_rich_with_embedder(query, options, self.embedder.as_deref())
+    }
+
+    /// As [`search_rich`](BuiltinSearch::search_rich), allowing a resident
+    /// server to pass a shared embedder across multiple warm clusters.
+    pub fn search_rich_with_embedder(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+        embedder: Option<&dyn Embedder>,
+    ) -> Result<(Vec<RichHit>, SearchMode), SearchError> {
+        let failed = |error: String| SearchError::Failed(format!("the search index: {error}"));
+        let parsed = parse_user_query(query);
+        let limit = options.limit.max(1);
+        if parsed.tokens.is_empty() && parsed.phrases.is_empty() {
+            return Ok((Vec::new(), SearchMode::Keyword));
+        }
+
+        let eligible = |note_id: &str| -> bool {
+            let Some(meta) = self.note_meta.get(note_id) else {
+                return false;
+            };
+            if let Some(prefix) = &options.path_prefix {
+                let norm = prefix.trim().trim_start_matches("./").trim_end_matches('/');
+                if !norm.is_empty()
+                    && !meta
+                        .path
+                        .strip_prefix(norm)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                    && !meta.path.starts_with(norm)
+                {
+                    return false;
+                }
+            }
+            if let Some(class) = &options.class
+                && !meta.class.eq_ignore_ascii_case(class.trim())
+            {
+                return false;
+            }
+            if let Some(scope) = &options.scope {
+                let wanted = scope.trim().trim_matches('/');
+                let matches_scope = meta
+                    .scope
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(wanted))
+                    || meta
+                        .path
+                        .strip_prefix(wanted)
+                        .is_some_and(|rest| rest.starts_with('/'));
+                if !matches_scope {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let mut weighted_rankings: Vec<(f64, Vec<(&str, &str)>)> = Vec::new();
+
+        // 1. Strict all-terms / phrase BM25 ranking (strongest precision signal).
+        if let Some(fts_and) = parsed.fts_and_query() {
+            let ids = self
+                .fts_match(&fts_and, None)
+                .map_err(|e| failed(e.to_string()))?;
+            let ranked = self.by_note_filtered(&ids, &eligible);
+            if !ranked.is_empty() {
+                weighted_rankings.push((2.0, ranked));
+            }
+        }
+
+        // 2. Broad OR BM25 ranking (recall for multi-word natural-language
+        //    queries; skipped for single-phrase or single-identifier queries so
+        //    exact lookups like `"foo bar"` or `MY_TOKEN_B` stay precise).
+        if let Some(fts_or) = parsed.fts_or_query() {
+            let ids = self
+                .fts_match(&fts_or, None)
+                .map_err(|e| failed(e.to_string()))?;
+            let ranked = self.by_note_filtered(&ids, &eligible);
+            if !ranked.is_empty() {
+                weighted_rankings.push((1.0, ranked));
+            }
+        }
+
+        // 3. Title, path, alias, and heading lexical boost ranking.
+        let metadata_ranked = self.rank_metadata(&parsed, &eligible);
+        if !metadata_ranked.is_empty() {
+            weighted_rankings.push((2.2, metadata_ranked));
+        }
+
+        // 4. Optional semantic vector similarity (only in Hybrid mode when
+        //    both vectors and an embedder are available).
+        let mut effective_mode = SearchMode::Keyword;
+        if options.mode == SearchMode::Hybrid
+            && self.has_vectors()
+            && let Some(model) = embedder
+        {
+            let vector = model
+                .embed_query(query)
+                .map_err(|e| failed(e.to_string()))?;
+            let ids = self.nearest(&vector, None);
+            let ranked = self.by_note_filtered(&ids, &eligible);
+            if !ranked.is_empty() {
+                weighted_rankings.push((1.2, ranked));
+            }
+            effective_mode = SearchMode::Hybrid;
+        }
+
+        if weighted_rankings.is_empty() {
+            return Ok((Vec::new(), effective_mode));
+        }
+
+        let max_weight_sum: f64 = weighted_rankings.iter().map(|(w, _)| *w).sum();
+        let best = max_weight_sum / (FUSION_K + 1.0);
+        // Track (total_rrf_score, best_single_share, best_section_key) so the
+        // highest-ranked signal chooses the displayed section.
+        let mut fused: HashMap<&str, (f64, f64, &str)> = HashMap::new();
+        for (weight, ranking) in &weighted_rankings {
+            for (rank, &(note, section)) in ranking.iter().enumerate() {
+                let share = weight / (FUSION_K + rank as f64 + 1.0);
+                let entry = fused.entry(note).or_insert((0.0, -1.0, section));
+                entry.0 += share;
+                if share > entry.1 {
+                    entry.1 = share;
+                    entry.2 = section;
+                }
+            }
+        }
+
+        let mut ranked_notes: Vec<(&str, &str, f64)> = fused
+            .into_iter()
+            .map(|(note, (score, _, section))| (note, section, (score / best).min(1.0)))
+            .collect();
+        ranked_notes.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(b.0)));
+        ranked_notes.truncate(limit);
+
+        let mut hits = Vec::with_capacity(ranked_notes.len());
+        for (note_id, section_key, score) in ranked_notes {
+            let Some(meta) = self.note_meta.get(note_id) else {
+                continue;
+            };
+            let sec = self
+                .section_meta
+                .get(&(note_id.to_string(), section_key.to_string()));
+            let (heading_path, line_start, line_end, text_id) = match sec {
+                Some(s) => (s.heading_path.clone(), s.start_line, s.end_line, s.text_id),
+                None => (String::new(), 1, 1, None),
+            };
+            let body = text_id
+                .and_then(|id| self.fetch_term_text(id).ok())
+                .unwrap_or_default();
+            let snippet = build_snippet(&body, &parsed, 220);
+            hits.push(RichHit {
+                note_id: note_id.to_string(),
+                path: meta.path.clone(),
+                title: meta.title.clone(),
+                class: meta.class.clone(),
+                section: section_key.to_string(),
+                heading_path,
+                line_start,
+                line_end,
+                snippet,
+                score,
+            });
+        }
+        Ok((hits, effective_mode))
+    }
+
+    fn fetch_term_text(&self, rowid: i64) -> rusqlite::Result<String> {
+        let mut stmt = self
+            .connection
+            .prepare_cached("SELECT text FROM terms WHERE rowid = ?")?;
+        stmt.query_row([rowid], |row| row.get(0))
+    }
+
+    fn fts_match(&self, fts_query: &str, skip: Option<&str>) -> rusqlite::Result<Vec<i64>> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT rowid FROM terms WHERE terms MATCH ? ORDER BY rank")?;
+        let mut rows = statement.query([fts_query])?;
+        let mut ids = Vec::new();
+        while ids.len() < POOL
+            && let Some(row) = rows.next()?
+        {
+            let id = row.get(0)?;
+            if self.elsewhere(id, skip) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    fn by_note_filtered<'a>(
+        &'a self,
+        ranking: &[i64],
+        eligible: &impl Fn(&str) -> bool,
+    ) -> Vec<(&'a str, &'a str)> {
+        let mut seen = HashSet::new();
+        let mut notes = Vec::new();
+        for id in ranking {
+            for (note, key) in self.sections.get(id).into_iter().flatten() {
+                if eligible(note.as_str()) && seen.insert(note.as_str()) {
+                    notes.push((note.as_str(), key.as_str()));
+                }
+            }
+        }
+        notes
+    }
+
+    /// Scores notes by exact phrase and token matches in title, aliases, path,
+    /// and section headings so exact-name lookups jump straight to the top.
+    fn rank_metadata<'a>(
+        &'a self,
+        parsed: &ParsedQuery,
+        eligible: &impl Fn(&str) -> bool,
+    ) -> Vec<(&'a str, &'a str)> {
+        let mut best_heading: HashMap<&str, (f64, &str)> = HashMap::new();
+        for ((note_id, sec_key), sec) in &self.section_meta {
+            if sec.heading_path.is_empty() || !eligible(note_id.as_str()) {
+                continue;
+            }
+            let h_score = field_match_score(&sec.heading_path, parsed, 3.0, 4.0);
+            if h_score > 0.0 {
+                let entry = best_heading
+                    .entry(note_id.as_str())
+                    .or_insert((0.0, sec_key.as_str()));
+                if h_score > entry.0 {
+                    *entry = (h_score, sec_key.as_str());
+                }
+            }
+        }
+
+        let mut scored: Vec<(f64, &str, &str)> = Vec::new();
+        for (note_id, meta) in &self.note_meta {
+            if !eligible(note_id.as_str()) {
+                continue;
+            }
+            let mut total = 0.0;
+            total += field_match_score(&meta.title, parsed, 4.0, 6.0);
+            total += field_match_score(&meta.path, parsed, 2.5, 3.5);
+            for alias in &meta.aliases {
+                total += field_match_score(alias, parsed, 3.5, 5.0);
+            }
+            let mut section_key = meta.first_section.as_deref().unwrap_or("");
+            if let Some(&(h_score, h_sec)) = best_heading.get(note_id.as_str()) {
+                total += h_score;
+                section_key = h_sec;
+            }
+            if total > 0.0 {
+                scored.push((total, note_id.as_str(), section_key));
+            }
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
+        scored.truncate(POOL);
+        scored.into_iter().map(|(_, n, s)| (n, s)).collect()
+    }
     fn row(&self, row: usize) -> &[f32] {
         &self.vectors[row * self.width..(row + 1) * self.width]
     }
@@ -606,19 +1036,23 @@ impl Search for BuiltinSearch {
         let mut rankings = vec![self.by_note(&keywords, skip)];
         rankings.extend(nearest.map(|ids| self.by_note(&ids, skip)));
         let best = rankings.len() as f64 / (FUSION_K + 1.0);
-        let mut fused: HashMap<&str, (f64, &str)> = HashMap::new();
-        // Vectors last, so that a note both found gets the section it's nearest.
+        // Track (total_score, best_rank_share, best_section) so whichever
+        // ranking placed the note highest determines its matched section.
+        let mut fused: HashMap<&str, (f64, f64, &str)> = HashMap::new();
         for ranking in &rankings {
             for (rank, (note, section)) in ranking.iter().enumerate() {
                 let share = 1.0 / (FUSION_K + rank as f64 + 1.0);
-                let entry = fused.entry(note).or_insert((0.0, section));
+                let entry = fused.entry(note).or_insert((0.0, -1.0, section));
                 entry.0 += share;
-                entry.1 = section;
+                if share > entry.1 {
+                    entry.1 = share;
+                    entry.2 = section;
+                }
             }
         }
         let mut hits: Vec<Hit> = fused
             .into_iter()
-            .map(|(note, (score, section))| Hit {
+            .map(|(note, (score, _, section))| Hit {
                 note: note.to_string(),
                 section: section.to_string(),
                 score: score / best,
@@ -635,6 +1069,211 @@ impl Search for BuiltinSearch {
 fn section_work(bytes: usize) -> f64 {
     let tokens = (bytes as f64 / CHARS_PER_TOKEN).clamp(MIN_EST_TOKENS, MAX_EST_TOKENS);
     tokens + (tokens * tokens) / MAX_EST_TOKENS
+}
+
+/// Parsed user search query split into quoted phrases and unquoted word tokens.
+struct ParsedQuery {
+    phrases: Vec<String>,
+    tokens: Vec<String>,
+}
+
+impl ParsedQuery {
+    fn fts_and_query(&self) -> Option<String> {
+        let mut clauses: Vec<String> = self
+            .phrases
+            .iter()
+            .map(|p| format!("\"{}\"", p.replace('"', "")))
+            .collect();
+        let mut tokens = self.tokens.clone();
+        tokens.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then(a.cmp(b)));
+        tokens.truncate(12);
+        for token in tokens {
+            clauses.push(format!("\"{token}\""));
+        }
+        (!clauses.is_empty()).then(|| clauses.join(" AND "))
+    }
+
+    fn fts_or_query(&self) -> Option<String> {
+        // Pure phrase / compound-identifier queries with no loose words rely on
+        // the exact phrase AND query so `SERVE_MARKER_B` never matches `SERVE_MARKER_A`.
+        if self.tokens.is_empty() && !self.phrases.is_empty() {
+            return None;
+        }
+        let mut clauses: Vec<String> = self
+            .phrases
+            .iter()
+            .map(|p| format!("\"{}\"", p.replace('"', "")))
+            .collect();
+        let mut tokens = self.tokens.clone();
+        tokens.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then(a.cmp(b)));
+        tokens.truncate(QUERY_TERMS);
+        for token in tokens {
+            clauses.push(format!("\"{token}\""));
+        }
+        (!clauses.is_empty()).then(|| clauses.join(" OR "))
+    }
+}
+
+fn parse_user_query(raw: &str) -> ParsedQuery {
+    let mut phrases = Vec::new();
+    let mut rest = String::with_capacity(raw.len());
+    let mut in_quotes = false;
+    let mut current = String::new();
+    for ch in raw.chars() {
+        if ch == '"' {
+            if in_quotes {
+                let cleaned = current
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_lowercase)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !cleaned.is_empty() {
+                    phrases.push(cleaned);
+                }
+                current.clear();
+                in_quotes = false;
+            } else {
+                in_quotes = true;
+            }
+        } else if in_quotes {
+            current.push(ch);
+        } else {
+            rest.push(ch);
+        }
+    }
+    if in_quotes && !current.is_empty() {
+        rest.push(' ');
+        rest.push_str(&current);
+    }
+
+    let mut all_words: Vec<String> = Vec::new();
+    for chunk in rest.split_whitespace() {
+        let trimmed = chunk.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+        if trimmed.contains('_') {
+            let parts: Vec<String> = trimmed
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_lowercase)
+                .collect();
+            if parts.len() >= 2 {
+                phrases.push(parts.join(" "));
+                continue;
+            }
+        }
+        for w in chunk
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+        {
+            all_words.push(w.to_lowercase());
+        }
+    }
+
+    let mut long_words: Vec<String> = all_words
+        .iter()
+        .filter(|w| w.chars().count() > 1)
+        .cloned()
+        .collect();
+    let tokens = if !long_words.is_empty() {
+        long_words.sort();
+        long_words.dedup();
+        long_words
+    } else if !all_words.is_empty() {
+        all_words.sort();
+        all_words.dedup();
+        all_words
+    } else {
+        Vec::new()
+    };
+    phrases.sort();
+    phrases.dedup();
+    ParsedQuery { phrases, tokens }
+}
+
+fn field_match_score(
+    field: &str,
+    parsed: &ParsedQuery,
+    token_weight: f64,
+    phrase_weight: f64,
+) -> f64 {
+    if field.is_empty() {
+        return 0.0;
+    }
+    let lower = field.to_lowercase();
+    let normalized = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let field_words: HashSet<&str> = normalized.split(' ').filter(|w| !w.is_empty()).collect();
+    let mut score = 0.0;
+    for phrase in &parsed.phrases {
+        if normalized.contains(phrase.as_str()) {
+            score += phrase_weight;
+        }
+    }
+    let mut matched = 0usize;
+    for token in &parsed.tokens {
+        if field_words.contains(token.as_str()) {
+            score += token_weight;
+            matched += 1;
+        } else if token.chars().count() >= 4 && lower.contains(token.as_str()) {
+            score += token_weight * 0.6;
+            matched += 1;
+        }
+    }
+    if !parsed.tokens.is_empty() && matched == parsed.tokens.len() && parsed.tokens.len() > 1 {
+        score += phrase_weight * 0.75;
+    }
+    score
+}
+
+/// Extracts a bounded contextual snippet around the first query match in `body`.
+fn build_snippet(body: &str, parsed: &ParsedQuery, max_chars: usize) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max_chars {
+        return trimmed.to_string();
+    }
+    let lower = trimmed.to_lowercase();
+    let mut match_byte: Option<usize> = None;
+    for needle in parsed.phrases.iter().chain(&parsed.tokens) {
+        if let Some(pos) = lower.find(needle.as_str()) {
+            match_byte = Some(match_byte.map_or(pos, |best| best.min(pos)));
+        }
+    }
+    let match_char = match_byte.map(|b| lower[..b].chars().count()).unwrap_or(0);
+    let half = max_chars / 2;
+    let mut start = match_char.saturating_sub(half);
+    let mut end = (start + max_chars).min(chars.len());
+    if end - start < max_chars {
+        start = end.saturating_sub(max_chars);
+    }
+    // Snap start forward to a whitespace boundary when truncating the left edge.
+    if start > 0
+        && let Some(offset) = chars[start..end].iter().position(|c| c.is_whitespace())
+        && offset < 24
+    {
+        start = (start + offset + 1).min(end);
+    }
+    // Snap end backward to a whitespace boundary when truncating the right edge.
+    if end < chars.len()
+        && let Some(offset) = chars[start..end].iter().rposition(|c| c.is_whitespace())
+        && (end - (start + offset)) < 24
+    {
+        end = start + offset;
+    }
+    let slice: String = chars[start..end].iter().collect();
+    let slice = slice.trim();
+    match (start > 0, end < chars.len()) {
+        (true, true) => format!("…{slice}…"),
+        (true, false) => format!("…{slice}"),
+        (false, true) => format!("{slice}…"),
+        (false, false) => slice.to_string(),
+    }
 }
 
 #[cfg(test)]

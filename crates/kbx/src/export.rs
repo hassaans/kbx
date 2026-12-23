@@ -1,13 +1,12 @@
 //! `kbx export` and `kbx import`. The formats are in `docs/export.md`.
 
-use std::env;
 use std::error::Error;
 use std::fs;
 use std::io::{BufWriter, Read, Write, stdin, stdout};
 use std::path::Path;
 use std::process::ExitCode;
 
-use kbx_core::{Graph, IndexState, Project, index_state, parse_reviews, turtle};
+use kbx_core::{Graph, IndexState, index_state, parse_reviews, turtle};
 use serde::Serialize;
 use tracing::warn;
 
@@ -21,7 +20,7 @@ pub fn edges() -> Result<ExitCode, Box<dyn Error>> {
 
 /// Needs no index: reviews imported into a new vault are worth exporting.
 pub fn reviews() -> Result<ExitCode, Box<dyn Error>> {
-    let project = Project::discover(&env::current_dir()?)?;
+    let project = crate::discover_project()?;
     if !project.graph.is_file() {
         return Err(NO_INDEX.into());
     }
@@ -36,7 +35,8 @@ pub fn rdf() -> Result<ExitCode, Box<dyn Error>> {
 }
 
 pub fn import_reviews(file: Option<&Path>) -> Result<ExitCode, Box<dyn Error>> {
-    let project = Project::discover(&env::current_dir()?)?;
+    let project = crate::discover_project()?;
+    project.ensure_state_dir()?;
     let text = match file {
         Some(path) => {
             fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?
@@ -48,7 +48,11 @@ pub fn import_reviews(file: Option<&Path>) -> Result<ExitCode, Box<dyn Error>> {
         }
     };
     let reviews = parse_reviews(&text)?;
-    Graph::open(&project.graph)?.import_reviews(&reviews)?;
+    let graph = Graph::open(&project.graph)?;
+    graph.import_reviews(&reviews)?;
+    if let Some(shared_dir) = &project.shared_dir {
+        let _ = kbx_core::export_shared_state(&graph, shared_dir, Some(&project.ontology));
+    }
     println!("imported {}", plural(reviews.len(), "review"));
     Ok(ExitCode::SUCCESS)
 }

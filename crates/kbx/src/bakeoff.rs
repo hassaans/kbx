@@ -7,7 +7,6 @@
 //! `docs/judge-bakeoff.md`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::env;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
@@ -23,8 +22,8 @@ use kbx_gen::{
     Budget, Proposal, QmdSearch, Run, Scope, Search, generators, place_sections, store, suggest,
 };
 use kbx_judge::{
-    CandidateView, Judge, JudgeContext, JudgeId, NoteView, Plan, backend, backend_with_model,
-    first_ready, judge_all, pending, views,
+    CandidateView, Judge, JudgeContext, JudgeId, NoteView, Plan, backend_in_state,
+    backend_with_model_in_state, first_ready, judge_all, pending, views,
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -382,10 +381,14 @@ fn contestant(entry: &str, project: &Project) -> Result<Box<dyn Judge>, Box<dyn 
         )
         .into());
     }
-    let (config, vault) = (&project.config.judge, Some(project.vault.as_path()));
+    let (config, vault, state) = (
+        &project.config.judge,
+        Some(project.vault.as_path()),
+        Some(project.state_dir.as_path()),
+    );
     Ok(match model {
-        Some(model) => backend_with_model(id, model, config, vault),
-        None => backend(id, config, vault),
+        Some(model) => backend_with_model_in_state(id, model, config, vault, state),
+        None => backend_in_state(id, config, vault, state),
     })
 }
 
@@ -401,7 +404,8 @@ struct Effort {
 
 /// The bake-off's own database: verdicts, and what they took.
 fn open_cache(project: &Project) -> Result<Graph, Box<dyn Error>> {
-    let cache = Graph::open(&project.graph.with_file_name("bakeoff.sqlite"))?;
+    project.ensure_state_dir()?;
+    let cache = Graph::open(&project.bakeoff_db())?;
     cache.connection().execute_batch(
         "CREATE TABLE IF NOT EXISTS effort (backend TEXT, model TEXT, prompt_hash TEXT,
              ms INTEGER, cost_usd REAL, PRIMARY KEY(backend, model, prompt_hash));",
@@ -472,8 +476,7 @@ fn open_index(project: &Project, yaml: &str) -> Result<Graph, Box<dyn Error>> {
 }
 
 fn read_ontology(project: &Project) -> Result<(String, Ontology), Box<dyn Error>> {
-    let yaml = fs::read_to_string(&project.ontology)
-        .map_err(|error| format!("{}: {error}", project.ontology.display()))?;
+    let yaml = crate::read_ontology(project)?;
     let ontology = Ontology::parse(&yaml)?;
     Ok((yaml, ontology))
 }
@@ -498,7 +501,7 @@ fn proposal(label: &Label) -> Proposal {
 }
 
 pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
-    let project = Project::discover(&env::current_dir()?)?;
+    let project = crate::discover_project()?;
     let size = suggesting::batch_size(&project, options.batch)?;
     let (yaml, ontology) = read_ontology(&project)?;
     let graph = open_index(&project, &yaml)?;
@@ -737,7 +740,7 @@ fn stratify(choices: Vec<Choice>, count: usize) -> Vec<Choice> {
 }
 
 pub fn prepare(options: Preparing) -> Result<ExitCode, Box<dyn Error>> {
-    let project = Project::discover(&env::current_dir()?)?;
+    let project = crate::discover_project()?;
     let (yaml, ontology) = read_ontology(&project)?;
     let graph = open_index(&project, &yaml)?;
     let exclusions = project.exclusions()?;
@@ -848,7 +851,8 @@ pub fn prepare(options: Preparing) -> Result<ExitCode, Box<dyn Error>> {
 /// Stores the pairs in `file` as candidates. Nothing else in `kbx review`'s
 /// queue changes, and no judge has seen them: a person labels them blind.
 pub fn enqueue(file: &Path) -> Result<ExitCode, Box<dyn Error>> {
-    let project = Project::discover(&env::current_dir()?)?;
+    let project = crate::discover_project()?;
+    project.ensure_state_dir()?;
     let graph = Graph::open(&project.graph)?;
     let anchors = project.config.write.section_anchors;
     let mut candidates = Vec::new();

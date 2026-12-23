@@ -30,7 +30,9 @@ use kbx_core::{Graph, Ontology};
 use serde_json::Value;
 
 pub use alias::{AliasCooccur, MAX_PAIRS_PER_TERM};
-pub use builtin::{BuiltinSearch, SearchIndex, SyncError, Synced};
+pub use builtin::{
+    BuiltinSearch, RichHit, SearchIndex, SearchMode, SearchOptions, SearchStats, SyncError, Synced,
+};
 pub use cache::{CachedSearch, SearchCache, vault_state};
 pub use contradiction::ContradictionPair;
 pub use embed::{

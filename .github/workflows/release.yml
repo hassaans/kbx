@@ -116,6 +116,20 @@ jobs:
             builder: zigbuild
             zig_target: aarch64-unknown-linux-gnu.2.35
             run_tests: "true"
+          - target: x86_64-unknown-linux-musl
+            os: linux
+            runs-on: [self-hosted, linux, teammesh-linux]
+            asset: kbx-linux-x64-musl
+            builder: zigbuild
+            zig_target: x86_64-unknown-linux-musl
+            run_tests: "false"
+          - target: aarch64-unknown-linux-musl
+            os: linux
+            runs-on: [self-hosted, linux, teammesh-linux]
+            asset: kbx-linux-arm64-musl
+            builder: zigbuild
+            zig_target: aarch64-unknown-linux-musl
+            run_tests: "false"
           # A static CRT, because a clean Windows has no VCRUNTIME140.dll.
           - target: x86_64-pc-windows-msvc
             os: linux
@@ -123,6 +137,15 @@ jobs:
             package: kbx-windows-x64
             extension: .exe
             builder: xwin
+            rustflags: -C target-feature=+crt-static
+            run_tests: "false"
+          - target: aarch64-pc-windows-msvc
+            os: linux
+            runs-on: [self-hosted, linux, teammesh-linux]
+            asset: kbx-windows-arm64
+            extension: .exe
+            builder: xwin
+            xwin_arm64_shim: "true"
             rustflags: -C target-feature=+crt-static
             run_tests: "false"
     env:
@@ -165,7 +188,12 @@ jobs:
               ;;
             xwin)
               rm -f "$HOME/.cache/cargo-xwin/clang-cl"
-              cargo xwin build --release --package kbx --locked --target "${{ matrix.target }}"
+              if [ "${{ matrix.xwin_arm64_shim }}" = "true" ]; then
+                PATH="$PWD/.github/scripts/windows-arm64:$PATH" \
+                  cargo xwin build --release --package kbx --locked --target "${{ matrix.target }}"
+              else
+                cargo xwin build --release --package kbx --locked --target "${{ matrix.target }}"
+              fi
               ;;
             *)
               echo "unknown builder: ${{ matrix.builder }}" >&2
@@ -188,15 +216,28 @@ jobs:
           else
             echo "Skipping native test execution for cross-compiled target ${{ matrix.target }}."
           fi
+      - name: Sign macOS binary with hardened runtime (when identity is configured)
+        if: matrix.os == 'macos'
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          bin="${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release/kbx${{ matrix.extension }}"
+          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$bin"
+            codesign --verify --strict --verbose=2 "$bin"
+          else
+            echo "APPLE_SIGNING_IDENTITY not set; skipping hardened-runtime codesign."
+          fi
       - name: Stage release binary
         shell: bash
         run: |
           mkdir -p staged
           cp "${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release/kbx${{ matrix.extension }}" \
-            "staged/${{ matrix.package }}${{ matrix.extension }}"
+            "staged/${{ matrix.package || matrix.asset }}${{ matrix.extension }}"
       - uses: actions/upload-artifact@v7
         with:
-          name: binary-${{ matrix.package }}
+          name: binary-${{ matrix.package || matrix.asset }}
           path: staged/*
           if-no-files-found: error
 
@@ -221,10 +262,15 @@ jobs:
           pattern: binary-*
           path: binaries
           merge-multiple: true
-      - name: Pack the six npm packages
+      - name: Pack the npm platform packages
         run: |
           for binary in binaries/*; do
-            npm/pack.sh "$(basename "$binary" .exe)" dist "$binary"
+            pkg="$(basename "$binary" .exe)"
+            if [[ -f "npm/$pkg/package.json" ]]; then
+              npm/pack.sh "$pkg" dist "$binary"
+            else
+              echo "Skipping npm pack for GitHub-Release-only binary: $pkg"
+            fi
           done
           npm/pack.sh kbx-cli dist
       - name: Run the binary from its tarball

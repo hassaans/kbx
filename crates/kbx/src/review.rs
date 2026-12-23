@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use kbx_core::{
     AcceptedRelation, AcceptedType, Decision, Graph, IndexError, IndexOptions, IndexState, Item,
     Ontology, Preview, Project, Queue, ReviewError, STRIKES, TypeProposal, accepted_relations,
-    accepted_types, cid, index_state, index_vault, pending_type_proposals, suppressed_pairs,
-    written_paths,
+    accepted_types, cid, export_shared_state, index_state, index_vault, pending_type_proposals,
+    suppressed_pairs, written_paths,
 };
 use serde_json::{Value, json};
 use tracing::warn;
@@ -43,7 +43,9 @@ pub(crate) struct Session {
 
 impl Session {
     fn open() -> Result<Session, Box<dyn Error>> {
-        Session::of(Project::discover(&env::current_dir()?)?)
+        let project = crate::discover_project()?;
+        project.ensure_state_dir()?;
+        Session::of(project)
     }
 
     pub(crate) fn of(project: Project) -> Result<Session, Box<dyn Error>> {
@@ -53,12 +55,25 @@ impl Session {
 
     /// For looking only: the database stays as it is.
     pub(crate) fn read_only() -> Result<Session, Box<dyn Error>> {
-        let project = Project::discover(&env::current_dir()?)?;
+        let project = crate::discover_project()?;
         if !project.graph.is_file() {
             return Err(NO_INDEX.into());
         }
         let graph = Graph::open_read_only(&project.graph)?;
         Session::with(project, graph)
+    }
+
+    /// Persists decisions to `--shared-dir` when shared team state is active.
+    pub(crate) fn flush_shared(&self) {
+        if let Some(shared_dir) = &self.project.shared_dir
+            && let Err(error) =
+                export_shared_state(&self.graph, shared_dir, Some(&self.project.ontology))
+        {
+            warn!(
+                "could not sync shared team state to {}: {error}",
+                shared_dir.display()
+            );
+        }
     }
 
     fn with(project: Project, graph: Graph) -> Result<Session, Box<dyn Error>> {
@@ -268,26 +283,36 @@ fn decision<'a>(rel: &'a Option<String>, reason: &'a Option<String>) -> Decision
     }
 }
 
+fn resolve_reviewer(cli: &Option<String>) -> Option<String> {
+    cli.clone()
+        .or_else(|| env::var("KBX_REVIEWER").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// `kbx accept`: into the notes on a vault that writes to them, unless told not
 /// to, and otherwise into `.kbx/`.
 pub fn accept(
     cids: &[String],
     rel: &Option<String>,
     reason: &Option<String>,
+    reviewer: &Option<String>,
     no_write: bool,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let mut session = Session::open()?;
+    let reviewer = resolve_reviewer(reviewer);
     if no_write || !session.writes_notes() {
-        return accept_unwritten(session, cids, rel, reason);
+        return accept_unwritten(session, cids, rel, reason, reviewer.as_deref());
     }
     let mut written = Vec::new();
     let code = each(cids, |cid| {
-        let accepted = kbx_core::accept(
+        let accepted = kbx_core::accept_with_reviewer(
             &session.graph,
             &session.project.vault,
             &session.ontology,
             cid,
             decision(rel, reason),
+            reviewer.as_deref(),
         )?;
         println!(
             "accepted {cid}: {} -{}-> {}",
@@ -300,6 +325,7 @@ pub fn accept(
         Ok(())
     });
     session.reindex(&written)?;
+    session.flush_shared();
     Ok(code)
 }
 
@@ -309,15 +335,17 @@ fn accept_unwritten(
     cids: &[String],
     rel: &Option<String>,
     reason: &Option<String>,
+    reviewer: Option<&str>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let mut preview = Preview::default();
     let code = each(cids, |cid| {
-        let accepted = kbx_core::accept_unwritten(
+        let accepted = kbx_core::accept_unwritten_with_reviewer(
             &session.graph,
             &session.project.vault,
             &session.ontology,
             cid,
             decision(rel, reason),
+            reviewer,
             &mut preview,
         )?;
         println!(
@@ -330,6 +358,7 @@ fn accept_unwritten(
         }
         Ok(())
     });
+    session.flush_shared();
     print_preview(&preview);
     Ok(code)
 }
@@ -402,14 +431,17 @@ pub fn reject(
     cids: &[String],
     rel: &Option<String>,
     reason: &Option<String>,
+    reviewer: &Option<String>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let mut session = Session::open()?;
-    Ok(each(cids, |cid| {
-        let rejected = kbx_core::reject(
+    let reviewer = resolve_reviewer(reviewer);
+    let code = each(cids, |cid| {
+        let rejected = kbx_core::reject_with_reviewer(
             &session.graph,
             &session.ontology,
             cid,
             decision(rel, reason),
+            reviewer.as_deref(),
         )?;
         let outcome = if rejected.suppressed() {
             ", suppressed; `kbx unreject` lifts it"
@@ -424,25 +456,32 @@ pub fn reject(
             eprintln!("warning: {cid}: its staged line stays: {error}");
         }
         Ok(())
-    }))
+    });
+    session.flush_shared();
+    Ok(code)
 }
 
 pub fn defer(
     cids: &[String],
     rel: &Option<String>,
     reason: &Option<String>,
+    reviewer: &Option<String>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let session = Session::open()?;
-    Ok(each(cids, |cid| {
-        kbx_core::defer(
+    let reviewer = resolve_reviewer(reviewer);
+    let code = each(cids, |cid| {
+        kbx_core::defer_with_reviewer(
             &session.graph,
             &session.ontology,
             cid,
             decision(rel, reason),
+            reviewer.as_deref(),
         )?;
         println!("deferred {cid}");
         Ok(())
-    }))
+    });
+    session.flush_shared();
+    Ok(code)
 }
 
 /// `kbx sync-stage`. The notes were edited, so the index comes first: a link
@@ -531,14 +570,16 @@ fn today() -> String {
 
 pub fn unreject(cids: &[String]) -> Result<ExitCode, Box<dyn Error>> {
     let session = Session::open()?;
-    Ok(each(cids, |cid| {
+    let code = each(cids, |cid| {
         let lifted = kbx_core::unreject(&session.graph, cid)?;
         println!(
             "unrejected {cid}: {} and {}, {} strikes cleared",
             lifted.pair.0, lifted.pair.1, lifted.strikes
         );
         Ok(())
-    }))
+    });
+    session.flush_shared();
+    Ok(code)
 }
 
 pub fn list_suppressed() -> Result<ExitCode, Box<dyn Error>> {
@@ -615,21 +656,24 @@ pub fn accept_type(
     notes: &[String],
     class: &Option<String>,
     reason: &Option<String>,
+    reviewer: &Option<String>,
     no_write: bool,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let mut session = Session::open()?;
+    let reviewer = resolve_reviewer(reviewer);
     let write_fm = session.writes_notes() && !no_write;
     let mut written = Vec::new();
     let mut diffs = Vec::new();
     let mut code = ExitCode::SUCCESS;
     for note_id in notes {
-        match kbx_core::accept_type(
+        match kbx_core::accept_type_with_reviewer(
             &session.graph,
             &session.project.vault,
             &session.ontology,
             note_id,
             class.as_deref(),
             reason.as_deref(),
+            reviewer.as_deref(),
             write_fm,
         ) {
             Ok(outcome) => {
@@ -656,6 +700,7 @@ pub fn accept_type(
     if !written.is_empty() {
         session.reindex(&written)?;
     }
+    session.flush_shared();
     for diff in diffs {
         match stdout().is_terminal() {
             true => print!("{}", tui::plain(&diff)),
@@ -671,16 +716,19 @@ pub fn reject_type(
     notes: &[String],
     class: &Option<String>,
     reason: &Option<String>,
+    reviewer: &Option<String>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let session = Session::open()?;
+    let reviewer = resolve_reviewer(reviewer);
     let mut code = ExitCode::SUCCESS;
     for note_id in notes {
-        match kbx_core::reject_type(
+        match kbx_core::reject_type_with_reviewer(
             &session.graph,
             &session.ontology,
             note_id,
             class.as_deref(),
             reason.as_deref(),
+            reviewer.as_deref(),
         ) {
             Ok((id, cls)) => println!("rejected type for {id}: {cls}"),
             Err(error) => {
@@ -689,5 +737,6 @@ pub fn reject_type(
             }
         }
     }
+    session.flush_shared();
     Ok(code)
 }

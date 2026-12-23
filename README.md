@@ -17,9 +17,13 @@ kbx lint                   # check the vault; exits 1 if there are errors
 kbx lint notes/a.md        # report on the files you changed
 kbx lint --strict          # treat warnings as errors
 kbx lint --format json     # findings as JSON; `kbx lint --help` lists the codes
-kbx graph neighbors <id>   # the typed edges at a note
-kbx graph path <a> <b>     # a shortest typed path between two notes
-kbx graph stats            # node, edge and section counts
+kbx graph neighbors <id>   # the typed edges at a note (add --json; read-only)
+kbx graph path <a> <b>     # a shortest typed path between two notes (add --json)
+kbx graph stats            # node, edge and section counts (add --json)
+kbx search <query>         # keyword-first full-text search with snippets and path:line (--json, --hybrid, --path, --type, --scope)
+kbx clusters list          # list isolated clusters configured in a multi-cluster root (--json)
+kbx sync-shared            # import/export mergeable team ontology, decisions, and reviews in --shared-dir
+kbx serve                  # resident NDJSON stdio helper for low-latency multi-cluster queries
 kbx suggest                # store link candidates from every generator
 kbx suggest --dry-run      # counts and token estimates; the database is left alone
 kbx suggest --note <id> --generators schema_gap,alias_cooccur
@@ -143,6 +147,14 @@ Outside the vault:
 
 ### Search
 
+`kbx search <query>` queries the vault directly from the terminal or from tools
+and agents (`--json` emits structured hits with `path`, `title`, `section`,
+`line_start`, `line_end`, `snippet`, and `score`, plus `--path`, `--type`, and
+`--scope` filters). `kbx index` and `kbx watch` keep the FTS5 keyword index
+fresh automatically, and `kbx search` defaults to **keyword-first** mode so it
+never forces a 134 MB model download. Pass `--hybrid` to combine FTS5 BM25 with
+local embeddings once vectors are indexed.
+
 `kbx suggest` has two search backends, and `search` in `kbx.toml` says which.
 `kbx doctor` prints the one in use.
 
@@ -176,10 +188,29 @@ Set `qmd.index` to use an index of your own; kbx then searches it but leaves upd
 it to you.
 
 kbx leaves some folders alone, as if they weren't there: hidden ones, what `.gitignore`
-files ignore, and what `exclude` in `kbx.toml` lists, which starts with `node_modules`
-and folders named like secrets such as `credentials`. They aren't scopes, aren't
+and `.syncignore` files ignore, and what `exclude` in `kbx.toml` lists, which starts with `node_modules`
+and folders named like secrets such as `credentials` (and `repos` / `worktrees` in multi-cluster vaults). They aren't scopes, aren't
 indexed, and no judge sees them. `kbx init` says which top-level folders it skipped.
 [docs/excluding.md](docs/excluding.md) has the rule and how to change the list.
+
+### Multiple clusters, shared team state, and `kbx serve`
+
+One workspace root can host multiple completely isolated clusters (for example
+`personal/` and `organizations/*`) via `[clusters]` in `.kbx/kbx.toml` or via
+global flags `--root`, `--cluster <name>` (`KBX_CLUSTER`), `--state-dir <dir>`
+(`KBX_STATE_DIR`), and `--shared-dir <dir>` (`KBX_SHARED_DIR`):
+
+- Each cluster keeps its own graph DB, search index, ontology/labels, relations,
+  and `.syncignore`/`.gitignore` exclusions with zero cross-cluster leakage.
+- Local SQLite caches live under `--state-dir` (or `<cluster>/.kbx/` by default)
+  and are 100% disposable and rebuildable.
+- Team-shared state (`ontology.yaml`, accepted relations, accepted types, and
+  reviews with optional `--reviewer` attribution) is written as one canonical
+  JSON file per record under `--shared-dir` (default `<cluster>/.tm/kb/`) so
+  synced folders merge cleanly without binary SQLite conflicts.
+- `kbx serve` runs a resident NDJSON stdio helper keeping per-cluster search
+  indexes warm in memory across `search`, `index`, `graph.*`, `register`, and
+  `unregister` (`purge: true` removes local state on org revocation).
 
 Logs go to stderr. Set `KBX_LOG=debug` to see each file that's skipped, and pass
 `--log json` to get one JSON object per line.
@@ -194,9 +225,10 @@ npm i -g kbx-cli
 ```
 
 npm installs a prebuilt binary through an optional dependency. There are no
-install scripts, so `--ignore-scripts` works. Prebuilt binaries cover macOS arm64
-and x64, Linux x64 and arm64 with glibc, and Windows x64. Anywhere else, including
-Alpine and other musl systems, use Cargo:
+install scripts, so `--ignore-scripts` works. Prebuilt npm packages cover macOS
+arm64 and x64, Linux x64 and arm64 with glibc, and Windows x64; GitHub Releases
+also ship static Linux musl (x64, arm64) and Windows arm64 binaries. Anywhere
+else, use Cargo:
 
 ```sh
 cargo install kbx
@@ -221,4 +253,5 @@ KBX_BINARY=target/debug/kbx node --test "npm/test/*.test.js"
 
 ## License
 
-[AGPL-3.0](LICENSE)
+Publicly licensed under [AGPL-3.0-only](LICENSE). Commercial licensing is
+available from the copyright holder for proprietary bundling or distribution.

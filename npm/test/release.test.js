@@ -792,6 +792,14 @@ describe('release.yml', () => {
     assert.deepEqual(packages.sort(), TARGETS.map((row) => row.pkg).sort());
   });
 
+  it('also builds Linux musl and Windows arm64 GitHub Release assets', () => {
+    const assets = [...workflow.matchAll(/^ +asset: (\S+)\r?$/gm)].map((match) => match[1]);
+    assert.deepEqual(
+      assets.sort(),
+      ['kbx-linux-arm64-musl', 'kbx-linux-x64-musl', 'kbx-windows-arm64'],
+    );
+  });
+
   it('packs the shim, then dry-runs and publishes it after the platform packages', () => {
     assert.match(workflow, /^ +npm\/pack\.sh kbx-cli dist\r?$/m);
     const loops = [...workflow.matchAll(/^ +for pkg in (.+); do\r?$/gm)].map((match) => match[1].split(' '));

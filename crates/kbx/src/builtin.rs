@@ -15,9 +15,6 @@ use crate::embedding::{Backlog, Coverage, Embed, Engine};
 /// Environment variable overriding `--embed-minutes`.
 const EMBED_MINUTES_VAR: &str = "KBX_EMBED_MINUTES";
 
-/// The engine's index, next to the graph.
-const SEARCH_INDEX: &str = "search-index.sqlite";
-
 const SECTIONS: &str = "sections";
 
 /// Stands in for an index a read-only run can't build.
@@ -42,7 +39,7 @@ pub fn backend(
     embed: Embed,
     embed_minutes: Option<f64>,
 ) -> Result<Engine, Box<dyn Error>> {
-    let path = project.graph.with_file_name(SEARCH_INDEX);
+    let path = project.search_index();
     if read_only {
         return Ok(match SearchIndex::open_read_only(&path) {
             Some(index) => {
@@ -139,7 +136,7 @@ pub fn forget(
     graph: &Graph,
     excluded_dropped: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let path = project.graph.with_file_name(SEARCH_INDEX);
+    let path = project.search_index();
     if !path.is_file() {
         return Ok(());
     }
@@ -159,6 +156,25 @@ pub fn forget(
     }
     index.sync(graph, &project.vault, None, &mut |_, _| {})?;
     Ok(())
+}
+
+/// Brings the built-in FTS5 keyword index up to date with `graph` without ever
+/// downloading or loading the embedding model.
+pub fn sync_keywords(project: &Project, graph: &Graph) -> Result<kbx_gen::Synced, Box<dyn Error>> {
+    project.ensure_state_dir()?;
+    let path = project.search_index();
+    let index = SearchIndex::open(&path)?;
+    Ok(index.sync(graph, &project.vault, None, &mut |_, _| {})?)
+}
+
+/// Loads the local embedding model only if its weights are already present on
+/// disk (never triggers a network download).
+pub fn load_model_if_present() -> Result<Option<Box<dyn Embedder>>, EmbedError> {
+    if !MODEL.is_present() {
+        return Ok(None);
+    }
+    let dir = MODEL.fetch()?;
+    Ok(Some(Box::new(BertEmbedder::load(&MODEL, &dir)?)))
 }
 
 fn load_model() -> Result<Box<dyn Embedder>, EmbedError> {

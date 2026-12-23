@@ -39,10 +39,11 @@ use serde::{Deserialize, Serialize};
 
 pub use agy::AgyCli;
 pub use batch::{CandidateView, NoteView, Views, view_tokens, views, why_proposed};
-pub use cache::{CACHE_FILE, ProbeCache};
+pub use cache::{CACHE_FILE, CACHE_FILENAME, ProbeCache};
 pub use classifier::{
     ClassifierJudge, ClassifierModel, DEFAULT_L2, DEFAULT_MIN_CONFIDENCE, TrainingExample,
-    TrainingMetrics, cosine_between, extract_features, load_note_vectors, train_classifier,
+    TrainingMetrics, cosine_between, extract_features, load_note_vectors, load_note_vectors_from,
+    train_classifier,
 };
 pub use classify::{TypeConfirmReport, confirm_type_proposals, confirm_type_proposals_budgeted};
 pub use claude::ClaudeCli;
@@ -53,8 +54,9 @@ pub use prompt::{JudgeContext, SCHEMA, SYSTEM_PROMPT, pair_prompt_hash, prompt_h
 pub use propose::propose_ontology;
 pub use route::{Assignment, Routes, route};
 pub use run::{
-    Plan, Selection, Tally, backend, backend_with_model, backends, first_ready, judge_all,
-    judge_cascading, pending, pinned_backends,
+    Plan, Selection, Tally, backend, backend_in_state, backend_with_model,
+    backend_with_model_in_state, backends, backends_in_state, first_ready, judge_all,
+    judge_cascading, pending, pinned_backends, pinned_backends_in_state,
 };
 pub use verdict::{Decision, Verdict};
 

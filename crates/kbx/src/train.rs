@@ -2,16 +2,15 @@
 //! from exported review decisions (`kbx export reviews --jsonl`) or `.kbx/graph.sqlite`.
 
 use std::collections::BTreeMap;
-use std::env;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use kbx_core::{Graph, IndexState, NONE, Ontology, Project, cid, excerpt_of, index_state, ordered};
+use kbx_core::{Graph, IndexState, NONE, Ontology, cid, excerpt_of, index_state, ordered};
 use kbx_judge::{
     CandidateView, DEFAULT_L2, DEFAULT_MIN_CONFIDENCE, NoteView, TrainingExample, cosine_between,
-    load_note_vectors, train_classifier, why_proposed,
+    load_note_vectors_from, train_classifier, why_proposed,
 };
 use serde::Deserialize;
 
@@ -52,9 +51,8 @@ struct LabeledPair {
 }
 
 pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
-    let project = Project::discover(&env::current_dir()?)?;
-    let yaml = fs::read_to_string(&project.ontology)
-        .map_err(|e| format!("{}: {e}", project.ontology.display()))?;
+    let project = crate::discover_project()?;
+    let yaml = crate::read_ontology(&project)?;
     let ontology = Ontology::parse(&yaml)?;
     if !project.graph.is_file() {
         return Err("the vault has no index yet; run `kbx index`".into());
@@ -72,7 +70,7 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         return Err("no accept/reject review decisions found to train on".into());
     }
 
-    let vectors = load_note_vectors(&project.vault, &graph);
+    let vectors = load_note_vectors_from(&project.search_index(), &graph);
     let mut examples = Vec::new();
     let mut skipped = 0usize;
     for pair in pairs {
@@ -119,7 +117,7 @@ pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
 
     let dest = options
         .output
-        .unwrap_or_else(|| project.ontology.with_file_name("classifier.json"));
+        .unwrap_or_else(|| project.default_classifier_path());
     let model_name = dest
         .file_stem()
         .and_then(|s| s.to_str())

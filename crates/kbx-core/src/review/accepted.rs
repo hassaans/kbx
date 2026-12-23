@@ -89,17 +89,20 @@ pub(super) fn holds(connection: &Connection, cid: &str) -> rusqlite::Result<bool
 }
 
 /// Keeps an acceptance here and adds its edges.
-pub(super) fn hold(
+pub(crate) fn hold(
     tx: &Transaction<'_>,
     ontology: &Ontology,
     relation: &AcceptedRelation,
     decided_at: i64,
+    reviewer: Option<&str>,
 ) -> rusqlite::Result<()> {
     tx.execute(
-        "INSERT INTO accepted (cid, src, dst, rel, src_section, dst_section, decided_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO accepted (cid, src, dst, rel, src_section, dst_section, decided_at, reviewer)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(src, dst, rel) DO UPDATE SET cid = excluded.cid,
-             src_section = excluded.src_section, dst_section = excluded.dst_section",
+             src_section = excluded.src_section, dst_section = excluded.dst_section,
+             decided_at = excluded.decided_at,
+             reviewer = coalesce(excluded.reviewer, accepted.reviewer)",
         params![
             relation.cid,
             relation.src,
@@ -107,7 +110,8 @@ pub(super) fn hold(
             relation.rel,
             relation.src_section,
             relation.dst_section,
-            decided_at
+            decided_at,
+            reviewer
         ],
     )?;
     link_accepted(tx, ontology, &relation.src, &relation.dst, &relation.rel)
@@ -180,6 +184,7 @@ pub fn apply(
         let accepting = Accepting {
             rel: &relation.rel,
             reason: None,
+            reviewer: None,
             as_written: true,
             model_direction: None,
             preview: preview.as_deref_mut(),

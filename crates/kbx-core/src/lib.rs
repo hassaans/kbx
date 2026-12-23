@@ -28,20 +28,27 @@ mod ontology_ops;
 mod path;
 mod review;
 mod section;
+mod shared;
 mod type_review;
 mod vault;
 mod writer;
 
 pub use config::{
-    CONFIG_FILE, ClassifierConfig, Config, ConfigError, DEFAULT_MENTION_WEIGHT, EXAMPLE_ONTOLOGY,
-    GeneratorsConfig, InitReport, JudgeBackend, JudgeConfig, Project, Qmd, Rates, ScopeConfig,
-    Search, WriteConfig, init,
+    CLUSTER_VAR, CONFIG_FILE, ClassifierConfig, ClusterEntry, ClusterInfo, ClustersConfig, Config,
+    ConfigError, DEFAULT_MENTION_WEIGHT, DEFAULT_SHARED_DIR, EXAMPLE_ONTOLOGY, GeneratorsConfig,
+    InitReport, JudgeBackend, JudgeConfig, Project, ProjectOverrides, Qmd, ROOT_VAR, Rates,
+    SHARED_DIR_VAR, STATE_DIR_VAR, ScopeConfig, Search, WriteConfig, init,
 };
-pub use exclude::{DEFAULT_EXCLUDE, ExcludeError, Excluded, Exclusions, MAX_MASK, NoteMask};
+pub use exclude::{
+    DEFAULT_CLUSTER_EXCLUDE, DEFAULT_EXCLUDE, ExcludeError, Excluded, Exclusions, MAX_MASK,
+    NoteMask,
+};
 pub use export::{
     DEFAULT_NAMESPACE, EdgeRow, ImportError, NOTE_NAMESPACE, Review, parse_reviews, turtle,
 };
-pub use graph::{Graph, GraphStats, Neighbor, Node, has_type_tables, has_verdict_pair_hash};
+pub use graph::{
+    Graph, GraphStats, Neighbor, Node, has_column, has_type_tables, has_verdict_pair_hash,
+};
 pub use index::{
     DuplicateId, EmptiedFolder, GitignoreCounts, IndexError, IndexOptions, IndexReport, IndexState,
     LeftOut, MENTIONS, count_note_files, emptied_folder, emptied_folders, excluded_notes,
@@ -67,14 +74,20 @@ pub use path::{canonical_path, find_on_path};
 pub use review::{
     Accepted, AcceptedRelation, Applied, Decision, Deferred, Item, JUDGE_ERROR, Preview, Queue,
     Rejected, ReviewError, STRIKES, StageReport, Synced, Unrejected, accept, accept_unwritten,
-    accepted_relations, apply, cid, defer, excerpt, excerpt_of, hold_reviewed, locked_notes,
-    mark_reviewed, ordered, reject, section_anchor, section_cid, section_excerpt, stage,
+    accept_unwritten_with_reviewer, accept_with_reviewer, accepted_relations, apply, cid, defer,
+    defer_with_reviewer, excerpt, excerpt_of, hold_reviewed, locked_notes, mark_reviewed, ordered,
+    reject, reject_with_reviewer, section_anchor, section_cid, section_excerpt, stage,
     suppressed_pairs, sync_stage, unreject, unstage, written_paths,
 };
 pub use section::{Block, Section, section_key};
+pub use shared::{
+    SharedAcceptedRelation, SharedAcceptedType, SharedStateError, SharedSyncReport,
+    SharedTypeReview, export_shared_state, import_shared_state,
+};
 pub use type_review::{
     AcceptedType, TypeAcceptOutcome, TypeEvidence, TypeProposal, TypeReviewError, accept_type,
-    accepted_types, pending_type_proposals, reject_type, rejected_type_pairs, store_type_proposals,
+    accept_type_with_reviewer, accepted_types, pending_type_proposals, reject_type,
+    reject_type_with_reviewer, rejected_type_pairs, store_type_proposals,
 };
 pub use vault::{Finding, FindingCode, Resolved, ResolvedVia, Resolver, Severity, Vault};
 pub use writer::{

@@ -367,8 +367,13 @@ fn fit_logistic(
 /// `<vault>/.kbx/search-index.sqlite` if present. Returns an empty map if the
 /// search index does not exist or has no vectors.
 pub fn load_note_vectors(vault: &Path, graph: &Graph) -> HashMap<String, Vec<f32>> {
-    let index_path = vault.join(".kbx/search-index.sqlite");
-    let Ok(sconn) = Connection::open_with_flags(&index_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    load_note_vectors_from(&vault.join(".kbx/search-index.sqlite"), graph)
+}
+
+/// Loads mean L2-normalized per-note embedding vectors from an explicit
+/// `search-index.sqlite` path (supporting relocated `--state-dir`).
+pub fn load_note_vectors_from(index_path: &Path, graph: &Graph) -> HashMap<String, Vec<f32>> {
+    let Ok(sconn) = Connection::open_with_flags(index_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
     else {
         return HashMap::new();
     };

@@ -605,3 +605,29 @@ fn editing_a_config_in_kbx_takes_a_folder_out_while_watching() {
 
     watch.wait_until("the note to leave", || !is_indexed(&vault, 74));
 }
+
+#[test]
+fn saving_a_note_refreshes_the_search_index() {
+    let vault = indexed();
+    let watch = Watch::start(&vault, &["--debounce-ms", "200", "--reconcile-secs", "0"]);
+
+    vault.write(
+        "notes/searchable.md",
+        &note(
+            105,
+            "Concept",
+            "Contains WATCH_FRESH_SEARCH_TOKEN_99 for instant FTS5 lookup.",
+        ),
+    );
+    watch.wait_until("the note to be indexed", || is_indexed(&vault, 105));
+    watch.settle(&vault);
+
+    let out = vault.ok(&["search", "WATCH_FRESH_SEARCH_TOKEN_99", "--json"]);
+    let payload: serde_json::Value = serde_json::from_str(&out).expect("valid search json");
+    let hits = payload["hits"].as_array().expect("hits array");
+    assert!(
+        hits.iter()
+            .any(|h| h["path"].as_str() == Some("notes/searchable.md")),
+        "expected notes/searchable.md in search hits after watch save: {payload}"
+    );
+}

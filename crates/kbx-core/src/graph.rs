@@ -62,22 +62,22 @@ CREATE TABLE IF NOT EXISTS verdicts (cid TEXT, backend TEXT, model TEXT, prompt_
     created_at INTEGER, direction TEXT, pair_hash TEXT, PRIMARY KEY(cid, backend, model, prompt_hash));
 CREATE TABLE IF NOT EXISTS reviews (src TEXT, dst TEXT, rel TEXT,
     decision TEXT CHECK(decision IN ('accept','reject','defer')),
-    reason TEXT, strikes INTEGER DEFAULT 0, decided_at INTEGER, PRIMARY KEY(src, dst, rel));
+    reason TEXT, strikes INTEGER DEFAULT 0, decided_at INTEGER, reviewer TEXT, PRIMARY KEY(src, dst, rel));
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS staged (cid TEXT PRIMARY KEY, note TEXT, target TEXT, rel TEXT,
     hash TEXT, content TEXT);
 CREATE TABLE IF NOT EXISTS locks (id TEXT PRIMARY KEY, reviewed TEXT, baseline TEXT, current TEXT,
     held INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS accepted (cid TEXT, src TEXT, dst TEXT, rel TEXT, src_section TEXT,
-    dst_section TEXT, decided_at INTEGER, PRIMARY KEY(src, dst, rel));
+    dst_section TEXT, decided_at INTEGER, reviewer TEXT, PRIMARY KEY(src, dst, rel));
 CREATE INDEX IF NOT EXISTS accepted_cid ON accepted(cid);
 CREATE TABLE IF NOT EXISTS type_proposals (note_id TEXT PRIMARY KEY, proposed_class TEXT NOT NULL,
     score REAL NOT NULL, evidence TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS type_reviews (note_id TEXT NOT NULL, class TEXT NOT NULL,
     decision TEXT NOT NULL CHECK(decision IN ('accept','reject')), reason TEXT,
-    decided_at INTEGER NOT NULL, PRIMARY KEY(note_id, class));
+    decided_at INTEGER NOT NULL, reviewer TEXT, PRIMARY KEY(note_id, class));
 CREATE TABLE IF NOT EXISTS accepted_types (note_id TEXT PRIMARY KEY, class TEXT NOT NULL,
-    decided_at INTEGER NOT NULL);
+    decided_at INTEGER NOT NULL, reviewer TEXT);
 ";
 
 /// A note in the index.
@@ -140,6 +140,7 @@ impl Graph {
         add_held_column(&conn)?;
         add_verdict_direction_column(&conn)?;
         add_verdict_pair_hash_column(&conn)?;
+        add_reviewer_columns(&conn)?;
         Ok(Graph { conn })
     }
 
@@ -177,6 +178,22 @@ impl Graph {
                 |row| node(row, 0),
             )
             .optional()
+    }
+
+    /// The vault-relative path of the note with `id`, if indexed.
+    pub fn node_path(&self, id: &str) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row("SELECT path FROM files WHERE id = ?", [id], |row| {
+                row.get(0)
+            })
+            .optional()
+    }
+
+    /// Map of every indexed note `id` to its vault-relative `path`.
+    pub fn node_paths(&self) -> rusqlite::Result<HashMap<String, String>> {
+        let mut stmt = self.conn.prepare("SELECT id, path FROM files")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
     }
 
     /// Every edge at a note, outgoing first, then by `rel` and id. A relation
@@ -351,10 +368,26 @@ fn add_verdict_pair_hash_column(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Whether `verdicts` has the `pair_hash` column.
 pub fn has_verdict_pair_hash(conn: &Connection) -> rusqlite::Result<bool> {
-    let mut statement = conn.prepare("SELECT name FROM pragma_table_info('verdicts')")?;
+    has_column(conn, "verdicts", "pair_hash")
+}
+
+/// Upgrades `reviews`, `accepted`, `type_reviews`, and `accepted_types` with
+/// optional `reviewer` attribution for shared team state.
+fn add_reviewer_columns(conn: &Connection) -> rusqlite::Result<()> {
+    for table in ["reviews", "accepted", "type_reviews", "accepted_types"] {
+        if !has_column(conn, table, "reviewer")? {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN reviewer TEXT"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `table` has `column` (for safe read-only access to older DBs).
+pub fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     let columns = rows.collect::<rusqlite::Result<HashSet<String>>>()?;
-    Ok(columns.contains("pair_hash"))
+    Ok(columns.contains(column))
 }
 
 fn candidate_columns(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
