@@ -440,17 +440,17 @@ jobs:
           VERSION: ${{ needs.preflight.outputs.version }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
-  # Delete handoff artifacts immediately once no downstream job needs them, so
+  # Delete handoff artifacts immediately once every consumer has succeeded, so
   # PR dry runs and completed releases consume zero artifact storage quota.
-  # On failed real publishes, retain them (for retention-days: 1) so re-running
-  # failed publish jobs still works.
+  # On failed runs (dry run or publish), retain them (for 1 day) so re-running
+  # failed jobs still has its upstream artifacts.
   cleanup-artifacts:
     needs: [preflight, build, pack, github-release, npm-publish]
     if: >-
       always() &&
       needs.preflight.result == 'success' &&
       needs.preflight.outputs.superseded != 'true' &&
-      (needs.preflight.outputs.publish != 'true' ||
+      ((needs.preflight.outputs.publish != 'true' && needs.pack.result == 'success') ||
         (needs.github-release.result == 'success' && needs.npm-publish.result == 'success'))
     runs-on: [self-hosted, linux, teammesh-linux]
     timeout-minutes: 5

@@ -853,7 +853,7 @@ describe('release.yml', () => {
     );
     assert.match(cleanup, /^ {6}actions: write\r?$/m);
     assert.match(cleanup, /always\(\)/);
-    assert.match(cleanup, /needs\.preflight\.outputs\.publish != 'true'/);
+    assert.match(cleanup, /needs\.preflight\.outputs\.publish != 'true' && needs\.pack\.result == 'success'/);
     assert.match(cleanup, /needs\.github-release\.result == 'success' && needs\.npm-publish\.result == 'success'/);
     assert.match(cleanup, /gh api -X DELETE "repos\/\$\{GITHUB_REPOSITORY\}\/actions\/artifacts\/\$\{id\}"/);
   });
