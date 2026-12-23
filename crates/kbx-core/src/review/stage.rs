@@ -470,6 +470,7 @@ fn accept_as_written(
     let accepting = Accepting {
         rel: key,
         reason: Some(MOVED),
+        reviewer: None,
         as_written: true,
         model_direction: None,
         preview: None,

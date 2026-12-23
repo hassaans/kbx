@@ -8,6 +8,8 @@ mod hook;
 mod ontology_cmd;
 mod qmd;
 mod review;
+mod search_cmd;
+mod serve;
 mod suggest;
 mod train;
 mod tui;
@@ -15,19 +17,33 @@ mod watch;
 
 use std::env;
 use std::error::Error;
-use std::fs;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use kbx_core::{
-    Finding, Graph, IndexOptions, IndexReport, Neighbor, Node, Project, Search, Severity,
-    accepted_relations, index_vault, init, lint_vault,
+    Finding, Graph, IndexOptions, IndexReport, Neighbor, Node, Ontology, Project, ProjectOverrides,
+    Search, Severity, accepted_relations, export_shared_state, import_shared_state, index_vault,
+    init, lint_vault,
 };
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
+
+static CLI_OVERRIDES: OnceLock<ProjectOverrides> = OnceLock::new();
+
+pub(crate) fn project_overrides() -> ProjectOverrides {
+    CLI_OVERRIDES.get().cloned().unwrap_or_default().with_env()
+}
+
+pub(crate) fn discover_project() -> Result<Project, Box<dyn Error>> {
+    Ok(Project::discover_with(
+        &env::current_dir()?,
+        &project_overrides(),
+    )?)
+}
 
 const LINT_CODES: &str = "\
 Finding codes:
@@ -62,6 +78,18 @@ struct Cli {
     /// How to write logs, which go to stderr. KBX_LOG sets the level.
     #[arg(long, global = true, value_enum, default_value_t = LogFormat::Text)]
     log: LogFormat,
+    /// Select a named cluster inside a multi-cluster root folder (also `KBX_CLUSTER`).
+    #[arg(long, global = true, value_name = "NAME")]
+    cluster: Option<String>,
+    /// Relocate device-local SQLite caches outside the vault (also `KBX_STATE_DIR`).
+    #[arg(long, global = true, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
+    /// Mergeable shared team state directory (also `KBX_SHARED_DIR`; default `<cluster>/.tm/kb`).
+    #[arg(long, global = true, value_name = "DIR")]
+    shared_dir: Option<PathBuf>,
+    /// Explicit vault or cluster root directory (also `KBX_ROOT`).
+    #[arg(long, global = true, value_name = "DIR")]
+    root: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -110,13 +138,62 @@ enum Command {
         #[arg(long, hide = true)]
         in_kbx: bool,
     },
-    /// Compile the vault into .kbx/graph.sqlite, by content hash.
+    /// Compile the vault into graph.sqlite (and refresh keyword search), by content hash.
     Index {
         /// Ignore the stored hashes and rebuild.
         #[arg(long)]
         full: bool,
+        /// Index every configured cluster under a multi-cluster root in isolation.
+        #[arg(long)]
+        all_clusters: bool,
         /// Limit the run to these files and folders.
         paths: Vec<PathBuf>,
+    },
+    /// Search indexed notes with BM25, title/path/heading boost, snippets, and optional hybrid vectors.
+    Search {
+        /// The query string (supports `"exact phrases"` and free text).
+        query: String,
+        /// Print structured JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Maximum hits to return.
+        #[arg(long, default_value_t = 10, value_parser = parse_positive_usize)]
+        limit: usize,
+        /// Restrict results to paths under this prefix (relative to cluster root).
+        #[arg(long, value_name = "PREFIX")]
+        path: Option<String>,
+        /// Restrict results to notes of this ontology class (resolves aliases).
+        #[arg(long = "type", value_name = "CLASS")]
+        class: Option<String>,
+        /// Restrict results to notes in this top-level scope folder.
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
+        /// Keyword-only search (default; never loads the embedding model).
+        #[arg(long, conflicts_with = "hybrid")]
+        keyword_only: bool,
+        /// Fuse keyword results with local vector embeddings when available.
+        #[arg(long, conflicts_with = "keyword_only")]
+        hybrid: bool,
+    },
+    /// Inspect configured clusters in a multi-cluster root folder.
+    Clusters {
+        #[command(subcommand)]
+        action: ClustersAction,
+    },
+    /// Sync mergeable team state (`--shared-dir` / `<cluster>/.tm/kb`) with local SQLite.
+    SyncShared {
+        /// Pull shared team decisions from `--shared-dir` into local SQLite.
+        #[arg(long, conflicts_with = "push")]
+        pull: bool,
+        /// Push local SQLite decisions into `--shared-dir`.
+        #[arg(long, conflicts_with = "pull")]
+        push: bool,
+    },
+    /// Run a resident line-delimited JSON-RPC helper over stdio for low-latency daemon queries.
+    Serve {
+        /// Preload discovered clusters into warm memory on startup.
+        #[arg(long)]
+        preload: bool,
     },
     /// Check notes against the ontology. Exits 1 if there are errors.
     #[command(after_help = LINT_CODES)]
@@ -127,12 +204,18 @@ enum Command {
         /// Promote warnings to errors.
         #[arg(long)]
         strict: bool,
+        /// Lint every configured cluster under a multi-cluster root in isolation.
+        #[arg(long)]
+        all_clusters: bool,
         /// Report on these files and folders alone, such as the ones you
         /// changed. They are still checked against the whole vault.
         paths: Vec<PathBuf>,
     },
     /// Query the index.
     Graph {
+        /// Print structured JSON output.
+        #[arg(long, global = true)]
+        json: bool,
         #[command(subcommand)]
         query: GraphQuery,
     },
@@ -282,6 +365,9 @@ enum Command {
         /// Why, kept in `type_reviews`.
         #[arg(long)]
         reason: Option<String>,
+        /// Who approved this decision (defaults to `KBX_REVIEWER`).
+        #[arg(long)]
+        reviewer: Option<String>,
         /// Keep the accepted type in `.kbx/` even with `[write] frontmatter = true`.
         #[arg(long)]
         no_write: bool,
@@ -298,6 +384,9 @@ enum Command {
         /// Why, kept in `type_reviews`.
         #[arg(long)]
         reason: Option<String>,
+        /// Who recorded this decision (defaults to `KBX_REVIEWER`).
+        #[arg(long)]
+        reviewer: Option<String>,
     },
     /// Accept candidates: the relation becomes a graph edge kept in .kbx, its
     /// inverse is derived, and a diff shows what writing it would do. Refused if
@@ -313,6 +402,9 @@ enum Command {
         /// Why, kept in the reviews table.
         #[arg(long)]
         reason: Option<String>,
+        /// Who approved this decision (defaults to `KBX_REVIEWER`).
+        #[arg(long)]
+        reviewer: Option<String>,
         /// Keep it in .kbx even with `[write] frontmatter = true`. Without that
         /// setting nothing is written anyway.
         #[arg(long)]
@@ -344,6 +436,9 @@ enum Command {
         /// Why, kept in the reviews table.
         #[arg(long)]
         reason: Option<String>,
+        /// Who recorded this decision (defaults to `KBX_REVIEWER`).
+        #[arg(long)]
+        reviewer: Option<String>,
     },
     /// Put off a decision, leaving candidates in the queue.
     Defer {
@@ -356,6 +451,9 @@ enum Command {
         /// Why, kept in the reviews table.
         #[arg(long)]
         reason: Option<String>,
+        /// Who recorded this decision (defaults to `KBX_REVIEWER`).
+        #[arg(long)]
+        reviewer: Option<String>,
     },
     /// Clear a pair's strikes, so generators can propose it again.
     Unreject {
@@ -415,6 +513,16 @@ enum Command {
         /// L2 regularization strength.
         #[arg(long, default_value_t = 0.1, value_parser = parse_minutes)]
         l2: f64,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClustersAction {
+    /// List discovered and configured isolated clusters.
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -479,6 +587,12 @@ enum GraphQuery {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let _ = CLI_OVERRIDES.set(ProjectOverrides {
+        cluster: cli.cluster,
+        state_dir: cli.state_dir,
+        shared_dir: cli.shared_dir,
+        root: cli.root,
+    });
     let filter = EnvFilter::try_from_env("KBX_LOG").unwrap_or_else(|_| EnvFilter::new("warn"));
     let logs = tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -492,17 +606,49 @@ fn main() -> ExitCode {
         Command::Init {
             ontology, search, ..
         } => run_init(ontology, search.map(Search::from)),
-        Command::Index { full, paths } => run_index(IndexOptions {
+        Command::Index {
             full,
+            all_clusters,
             paths,
-            ..IndexOptions::default()
+        } => run_index(
+            IndexOptions {
+                full,
+                paths,
+                ..IndexOptions::default()
+            },
+            all_clusters,
+        ),
+        Command::Search {
+            query,
+            json,
+            limit,
+            path,
+            class,
+            scope,
+            keyword_only,
+            hybrid,
+        } => search_cmd::run(search_cmd::Options {
+            query,
+            json,
+            limit,
+            path,
+            class,
+            scope,
+            keyword_only,
+            hybrid,
         }),
+        Command::Clusters {
+            action: ClustersAction::List { json },
+        } => run_clusters_list(json),
+        Command::SyncShared { pull, push } => run_sync_shared(pull, push),
+        Command::Serve { preload } => serve::run(preload),
         Command::Lint {
             format,
             strict,
+            all_clusters,
             paths,
-        } => run_lint(format, strict, &paths),
-        Command::Graph { query } => run_graph(query),
+        } => run_lint(format, strict, all_clusters, &paths),
+        Command::Graph { json, query } => run_graph(query, json),
         Command::Suggest {
             note,
             generators,
@@ -585,23 +731,36 @@ fn main() -> ExitCode {
             notes,
             class,
             reason,
+            reviewer,
             no_write,
-        } => review::accept_type(&notes, &class, &reason, no_write),
+        } => review::accept_type(&notes, &class, &reason, &reviewer, no_write),
         Command::RejectType {
             notes,
             class,
             reason,
-        } => review::reject_type(&notes, &class, &reason),
+            reviewer,
+        } => review::reject_type(&notes, &class, &reason, &reviewer),
         Command::Accept {
             cids,
             rel,
             reason,
+            reviewer,
             no_write,
-        } => review::accept(&cids, &rel, &reason, no_write),
+        } => review::accept(&cids, &rel, &reason, &reviewer, no_write),
         Command::Apply { dry_run } => review::apply(dry_run),
         Command::MarkReviewed { notes } => review::mark_reviewed(&notes),
-        Command::Reject { cids, rel, reason } => review::reject(&cids, &rel, &reason),
-        Command::Defer { cids, rel, reason } => review::defer(&cids, &rel, &reason),
+        Command::Reject {
+            cids,
+            rel,
+            reason,
+            reviewer,
+        } => review::reject(&cids, &rel, &reason, &reviewer),
+        Command::Defer {
+            cids,
+            rel,
+            reason,
+            reviewer,
+        } => review::defer(&cids, &rel, &reason, &reviewer),
         Command::Unreject { cids, list: false } => review::unreject(&cids),
         Command::Unreject { list: true, .. } => review::list_suppressed(),
         Command::SyncStage { mark_reviewed } => review::sync_stage(mark_reviewed),
@@ -695,24 +854,60 @@ fn run_init(ontology: Option<PathBuf>, search: Option<Search>) -> Result<ExitCod
 }
 
 fn read_ontology(project: &Project) -> Result<String, String> {
-    fs::read_to_string(&project.ontology)
-        .map_err(|error| format!("{}: {error}", project.ontology.display()))
+    project
+        .read_ontology_or_default()
+        .map_err(|error| error.to_string())
 }
 
-fn run_index(options: IndexOptions) -> Result<ExitCode, Box<dyn Error>> {
-    let project = Project::discover(&env::current_dir()?)?;
-    let ontology = read_ontology(&project)?;
+fn run_index(options: IndexOptions, all_clusters: bool) -> Result<ExitCode, Box<dyn Error>> {
+    if all_clusters {
+        let cwd = env::current_dir()?;
+        let overrides = project_overrides();
+        let clusters = Project::list_clusters(&cwd, &overrides)?;
+        let mut code = ExitCode::SUCCESS;
+        for info in clusters {
+            let mut ov = overrides.clone();
+            ov.cluster = Some(info.name.clone());
+            let project = Project::discover_with(&cwd, &ov)?;
+            println!("[cluster: {}]", info.name);
+            if let Err(error) = index_project(&project, &options) {
+                eprintln!("error: [{}]: {error}", info.name);
+                code = ExitCode::FAILURE;
+            }
+        }
+        return Ok(code);
+    }
+    let project = discover_project()?;
+    index_project(&project, &options)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn index_project(project: &Project, options: &IndexOptions) -> Result<(), Box<dyn Error>> {
+    let ontology_yaml = read_ontology(project)?;
+    let ontology = Ontology::parse(&ontology_yaml)?;
+    project.ensure_state_dir()?;
     let mut graph = Graph::open(&project.graph)?;
     let exclusions = project.exclusions()?;
     let defaults = project.config.type_defaults();
     let report = index_vault(
         &mut graph,
         &project.vault,
-        &ontology,
+        &ontology_yaml,
         &exclusions,
         &defaults,
-        &options,
+        options,
     )?;
+    if let Some(shared_dir) = &project.shared_dir
+        && shared_dir.is_dir()
+    {
+        import_shared_state(&graph, &ontology, shared_dir)?;
+    }
+    if project.config.backend() == Search::Builtin
+        && report.notes > 0
+        && let Err(error) = builtin::sync_keywords(project, &graph)
+    {
+        eprintln!("warning: could not refresh keyword search index: {error}");
+    }
     if report.rebuilt_for_upgrade {
         println!(
             "rebuilt the index because kbx was upgraded (reviews, accepted relations, and candidates were kept)"
@@ -723,6 +918,91 @@ fn run_index(options: IndexOptions) -> Result<ExitCode, Box<dyn Error>> {
     print_duplicates(&report);
     if report.stored_nothing() {
         return Err(stored_nothing(&report).into());
+    }
+    Ok(())
+}
+
+fn run_clusters_list(json_out: bool) -> Result<ExitCode, Box<dyn Error>> {
+    let cwd = env::current_dir()?;
+    let overrides = project_overrides();
+    let clusters = Project::list_clusters(&cwd, &overrides)?;
+    let mut rows = Vec::with_capacity(clusters.len());
+    for info in &clusters {
+        let graph_path = info.state_dir.join("graph.sqlite");
+        let notes = if graph_path.is_file() {
+            Graph::open_read_only(&graph_path)
+                .ok()
+                .and_then(|g| g.stats().ok())
+                .map(|s| s.nodes)
+        } else {
+            None
+        };
+        rows.push(json!({
+            "name": info.name,
+            "relative_path": info.relative_path,
+            "vault": info.vault.to_string_lossy(),
+            "state_dir": info.state_dir.to_string_lossy(),
+            "shared_dir": info.shared_dir.to_string_lossy(),
+            "ontology": info.ontology.to_string_lossy(),
+            "notes": notes,
+        }));
+    }
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if clusters.is_empty() {
+        println!("no clusters found");
+        return Ok(ExitCode::SUCCESS);
+    }
+    for (info, row) in clusters.iter().zip(&rows) {
+        let count = row["notes"]
+            .as_i64()
+            .map(|n| format!("{n} notes"))
+            .unwrap_or_else(|| "unindexed".to_string());
+        println!(
+            "{}  ({})  state={}  [{}]",
+            info.name,
+            info.relative_path,
+            info.state_dir.display(),
+            count
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_sync_shared(pull_only: bool, push_only: bool) -> Result<ExitCode, Box<dyn Error>> {
+    let project = discover_project()?;
+    let shared_dir = project
+        .shared_dir
+        .clone()
+        .unwrap_or_else(|| project.vault.join(kbx_core::DEFAULT_SHARED_DIR));
+    let ontology_yaml = read_ontology(&project)?;
+    let ontology = Ontology::parse(&ontology_yaml)?;
+    project.ensure_state_dir()?;
+    let graph = Graph::open(&project.graph)?;
+
+    if !push_only {
+        let pulled = import_shared_state(&graph, &ontology, &shared_dir)?;
+        println!(
+            "pulled from {}: {} relations, {} types, {} reviews, {} type reviews",
+            shared_dir.display(),
+            pulled.relations,
+            pulled.types,
+            pulled.reviews,
+            pulled.type_reviews
+        );
+    }
+    if !pull_only {
+        let pushed = export_shared_state(&graph, &shared_dir, Some(&project.ontology))?;
+        println!(
+            "pushed to {}: {} relations, {} types, {} reviews, {} type reviews",
+            shared_dir.display(),
+            pushed.relations,
+            pushed.types,
+            pushed.reviews,
+            pushed.type_reviews
+        );
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -804,9 +1084,28 @@ fn stored_nothing(report: &IndexReport) -> String {
 fn run_lint(
     format: LintFormat,
     strict: bool,
+    all_clusters: bool,
     paths: &[PathBuf],
 ) -> Result<ExitCode, Box<dyn Error>> {
-    let project = Project::discover(&env::current_dir()?)?;
+    if all_clusters {
+        let cwd = env::current_dir()?;
+        let overrides = project_overrides();
+        let clusters = Project::list_clusters(&cwd, &overrides)?;
+        let mut code = ExitCode::SUCCESS;
+        for info in clusters {
+            let mut ov = overrides.clone();
+            ov.cluster = Some(info.name.clone());
+            let project = Project::discover_with(&cwd, &ov)?;
+            if matches!(format, LintFormat::Text) {
+                println!("[cluster: {}]", info.name);
+            }
+            if lint_project(&project, format, strict, paths)? != ExitCode::SUCCESS {
+                code = ExitCode::FAILURE;
+            }
+        }
+        return Ok(code);
+    }
+    let project = discover_project()?;
     lint_project(&project, format, strict, paths)
 }
 
@@ -890,42 +1189,103 @@ fn finding_json(finding: &Finding, severity: Severity) -> serde_json::Value {
     })
 }
 
-fn run_graph(query: GraphQuery) -> Result<ExitCode, Box<dyn Error>> {
-    let project = Project::discover(&env::current_dir()?)?;
+fn run_graph(query: GraphQuery, json_out: bool) -> Result<ExitCode, Box<dyn Error>> {
+    let project = discover_project()?;
     if !project.graph.is_file() {
         return Err("the vault has no index yet; run `kbx index`".into());
     }
     let graph = Graph::open_read_only(&project.graph)?;
     match query {
         GraphQuery::Neighbors { id } => {
-            find_node(&graph, &id)?;
-            for neighbor in graph.neighbors(&id)? {
-                println!("{}", hop(&neighbor));
+            let node = find_node(&graph, &id)?;
+            let neighbors = graph.neighbors(&id)?;
+            if json_out {
+                let paths = graph.node_paths()?;
+                let rows: Vec<_> = neighbors
+                    .iter()
+                    .map(|n| neighbor_json(n, paths.get(&n.node.id).map(String::as_str)))
+                    .collect();
+                let payload = json!({
+                    "node": node_json(&node, paths.get(&node.id).map(String::as_str)),
+                    "neighbors": rows,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                for neighbor in neighbors {
+                    println!("{}", hop(&neighbor));
+                }
             }
         }
         GraphQuery::Path { from, to } => {
             let start = find_node(&graph, &from)?;
-            find_node(&graph, &to)?;
+            let end = find_node(&graph, &to)?;
             let hops = graph
                 .path(&from, &to)?
                 .ok_or_else(|| format!("no path from {from} to {to}"))?;
-            println!("{}", label(&start));
-            for neighbor in &hops {
-                println!("  {}", hop(neighbor));
+            if json_out {
+                let paths = graph.node_paths()?;
+                let rows: Vec<_> = hops
+                    .iter()
+                    .map(|n| neighbor_json(n, paths.get(&n.node.id).map(String::as_str)))
+                    .collect();
+                let payload = json!({
+                    "from": node_json(&start, paths.get(&start.id).map(String::as_str)),
+                    "to": node_json(&end, paths.get(&end.id).map(String::as_str)),
+                    "hops": rows,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("{}", label(&start));
+                for neighbor in &hops {
+                    println!("  {}", hop(neighbor));
+                }
             }
         }
         GraphQuery::Stats => {
             let stats = graph.stats()?;
-            println!("nodes {}", stats.nodes);
-            println!("edges {}", stats.edges);
-            if stats.accepted > 0 {
-                println!("accepted in .kbx {}", stats.accepted);
+            if json_out {
+                let payload = json!({
+                    "nodes": stats.nodes,
+                    "edges": stats.edges,
+                    "accepted": stats.accepted,
+                    "sections": stats.sections,
+                    "hidden": stats.hidden,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("nodes {}", stats.nodes);
+                println!("edges {}", stats.edges);
+                if stats.accepted > 0 {
+                    println!("accepted in .kbx {}", stats.accepted);
+                }
+                println!("sections {}", stats.sections);
+                println!("hidden links {}", stats.hidden);
             }
-            println!("sections {}", stats.sections);
-            println!("hidden links {}", stats.hidden);
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn node_json(node: &Node, path: Option<&str>) -> serde_json::Value {
+    json!({
+        "id": node.id,
+        "type": node.class,
+        "title": node.title,
+        "path": path,
+    })
+}
+
+fn neighbor_json(neighbor: &Neighbor, path: Option<&str>) -> serde_json::Value {
+    json!({
+        "id": neighbor.node.id,
+        "type": neighbor.node.class,
+        "title": neighbor.node.title,
+        "path": path,
+        "rel": neighbor.rel,
+        "origin": neighbor.origin,
+        "weight": neighbor.weight,
+        "incoming": neighbor.incoming,
+    })
 }
 
 fn find_node(graph: &Graph, id: &str) -> Result<Node, Box<dyn Error>> {

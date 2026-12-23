@@ -3,7 +3,6 @@
 use std::env;
 use std::error::Error;
 use std::fmt;
-use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -12,7 +11,7 @@ use kbx_core::{
     gitignore_counts, index_state,
 };
 use kbx_gen::MODEL;
-use kbx_judge::{Availability, JudgeId, backend};
+use kbx_judge::{Availability, JudgeId, backend_in_state};
 use sysinfo::System;
 use tokio::runtime;
 
@@ -50,14 +49,17 @@ pub fn run(fix: bool) -> Result<ExitCode, Box<dyn Error>> {
         healthy &= status != Status::Fail;
     };
 
-    let mut found = Project::discover(&env::current_dir()?);
+    let mut found = Project::discover_with(&env::current_dir()?, &crate::project_overrides());
     let config = found.as_mut().ok().map(|p| check_config(p, fix));
     match &found {
         Ok(project) => {
             report("vault", (Status::Ok, project.vault.display().to_string()));
+            if let Some(cluster) = &project.cluster {
+                report("cluster", (Status::Ok, cluster.clone()));
+            }
             report("config", config.unwrap_or((Status::Ok, String::new())));
             report("write", check_write(project));
-            let yaml = fs::read_to_string(&project.ontology).ok();
+            let yaml = project.read_ontology_or_default().ok();
             let ontology = check_ontology(project, yaml.as_deref());
             // Staleness means nothing against a file `kbx index` would refuse.
             let usable = yaml.as_deref().filter(|_| ontology.0 == Status::Ok);
@@ -90,7 +92,8 @@ pub fn run(fix: bool) -> Result<ExitCode, Box<dyn Error>> {
     let default = JudgeConfig::default();
     let config = project.map_or(&default, |project| &project.config.judge);
     let vault = project.map(|project| project.vault.as_path());
-    for (name, check) in check_judges(config, vault)? {
+    let state_dir = project.map(|project| project.state_dir.as_path());
+    for (name, check) in check_judges(config, vault, state_dir)? {
         report(&name, check);
     }
 
@@ -326,6 +329,7 @@ fn empty_index(project: &Project, counts: String) -> Check {
 fn check_judges(
     config: &JudgeConfig,
     vault: Option<&Path>,
+    state_dir: Option<&Path>,
 ) -> Result<Vec<(String, Check)>, Box<dyn Error>> {
     let runtime = runtime::Builder::new_current_thread()
         .enable_all()
@@ -347,7 +351,7 @@ fn check_judges(
     let mut chosen = None;
     let mut fallback = None;
     for id in order.iter().copied().chain(rest) {
-        let backend = backend(id, config, vault);
+        let backend = backend_in_state(id, config, vault, state_dir);
         let availability = runtime.block_on(backend.available());
         let ready = availability == Availability::Ready;
         let status = if ready { Status::Ok } else { Status::Warn };

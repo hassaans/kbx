@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# A `clang` that accepts clang-cl flags, for the Windows arm64 release build.
+#
+# cargo-xwin drives that target with clang-cl and puts clang-cl style flags in
+# CFLAGS (`/imsvc <dir>` for the CRT and SDK includes). `ring` ignores the
+# configured compiler on Windows arm64 and runs plain `clang` for its C and
+# assembly, because MSVC has no arm64 assembler it can use, but still inherits
+# those CFLAGS, and plain clang reads `/imsvc` as a file name. The release
+# workflow puts this directory first in PATH for that one target, so ring's
+# `clang` lands here: `/imsvc <dir>` becomes `-isystem <dir>`, everything else
+# passes through to the real clang. `clang-cl` here is a symlink to this file:
+# cargo-xwin takes the first `clang-cl` on PATH (or symlinks one to the first
+# `clang`, which would be this script), so when invoked under that name the
+# script runs the real clang in cl driver mode with the arguments untouched,
+# which is exactly what the clang-cl binary is.
+set -euo pipefail
+
+self=$(cd "$(dirname "$0")" && pwd)
+# The real clang: the first `clang` on PATH outside this directory.
+real=""
+IFS=: read -r -a dirs <<<"$PATH"
+for d in "${dirs[@]}"; do
+    [ "$d" = "$self" ] && continue
+    if [ -x "$d/clang" ]; then
+        real="$d/clang"
+        break
+    fi
+done
+[ -n "$real" ] || { echo "windows-arm64/clang: no real clang on PATH" >&2; exit 127; }
+
+case "$(basename "$0")" in
+    clang-cl) exec "$real" --driver-mode=cl "$@" ;;
+esac
+
+out=()
+args=("$@")
+i=0
+while [ $i -lt ${#args[@]} ]; do
+    a=${args[$i]}
+    case "$a" in
+        /imsvc)
+            out+=(-isystem "${args[$((i + 1))]}")
+            i=$((i + 2))
+            continue
+            ;;
+        /imsvc*) out+=(-isystem "${a#/imsvc}") ;;
+        *) out+=("$a") ;;
+    esac
+    i=$((i + 1))
+done
+exec "$real" "${out[@]}"

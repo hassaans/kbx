@@ -31,6 +31,9 @@ jobs:
     env:
       # gemm-f16 0.19.0 inline NEON fp16 asm needs +fp16 in unoptimized aarch64-linux builds on Rust 1.100+.
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C target-feature=+fp16
+      # Keep persistent debug caches compact on self-hosted runners with bounded VM disks.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
       - name: Persistent local Cargo cache
@@ -40,6 +43,13 @@ jobs:
             cache_dir="$HOME/Library/Caches/kbx/ci-target"
           else
             cache_dir="$HOME/.cache/kbx/ci-target"
+            mkdir -p "$HOME/.cache"
+            rm -rf "$cache_dir/debug/incremental" "$HOME/.cache/kbx/release-target/package"
+            avail_kb=$(df -Pk "$HOME/.cache" | awk 'NR==2 {print $4}')
+            if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 6291456 ]; then
+              echo "Low free space on $HOME/.cache (${avail_kb} KB); pruning kbx debug build cache."
+              rm -rf "$cache_dir" "$HOME/.cache/kbx/release-target/debug"
+            fi
           fi
           mkdir -p "$cache_dir"
           echo "CARGO_TARGET_DIR=$cache_dir" >> "$GITHUB_ENV"

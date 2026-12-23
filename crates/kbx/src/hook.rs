@@ -1,6 +1,5 @@
 //! `kbx hook install`: the git pre-commit hook and the Obsidian recipe (§8).
 
-use std::env;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,7 +51,7 @@ Obsidian saves often, and the command runs on each save. `kbx watch`, left
 running in a terminal, does the same with a debounce."#;
 
 pub fn install(force: bool) -> Result<ExitCode, Box<dyn Error>> {
-    let project = Project::discover(&env::current_dir()?)?;
+    let project = crate::discover_project()?;
     // The hook runs kbx from the vault root, so the config has to be found there.
     if !Project::discover(&project.vault).is_ok_and(|found| found.vault == project.vault) {
         return Err(format!(

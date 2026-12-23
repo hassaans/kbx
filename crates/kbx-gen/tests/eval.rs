@@ -36,6 +36,7 @@ fn review(src: &str, dst: &str, rel: &str, decision: &str) -> Review {
         reason: None,
         strikes: 0,
         decided_at: Some(0),
+        reviewer: None,
     }
 }
 

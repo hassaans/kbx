@@ -13,6 +13,9 @@ use crate::{Availability, JudgeId};
 /// Where the probe results live, from the vault root.
 pub const CACHE_FILE: &str = ".kbx/judge-cache.json";
 
+/// Filename of the probe cache inside a relocated state directory.
+pub const CACHE_FILENAME: &str = "judge-cache.json";
+
 /// How long a successful probe stands.
 const TTL_SECONDS: i64 = 24 * 60 * 60;
 
@@ -40,6 +43,14 @@ impl ProbeCache {
     pub fn new(vault: Option<&Path>) -> ProbeCache {
         ProbeCache {
             path: vault.map(|vault| vault.join(CACHE_FILE)),
+        }
+    }
+
+    /// The cache stored directly inside a relocated state directory
+    /// (`<state_dir>/judge-cache.json`).
+    pub fn in_state_dir(state_dir: Option<&Path>) -> ProbeCache {
+        ProbeCache {
+            path: state_dir.map(|dir| dir.join(CACHE_FILENAME)),
         }
     }
 
@@ -89,6 +100,7 @@ impl ProbeCache {
 /// Swaps in the new file in one step, so a crash can't leave half of one.
 fn replace(path: &Path, entries: &Entries) -> io::Result<()> {
     let folder = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(folder)?;
     let mut file = NamedTempFile::new_in(folder)?;
     file.write_all(serde_json::to_string_pretty(entries)?.as_bytes())?;
     file.persist(path)?;

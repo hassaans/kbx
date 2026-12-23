@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use rusqlite::{Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::graph::Graph;
+use crate::graph::{Graph, has_column};
 use crate::index::MENTIONS;
 use crate::ontology::Ontology;
 
@@ -64,6 +64,9 @@ pub struct Review {
     pub strikes: i64,
     /// When, in seconds since the epoch.
     pub decided_at: Option<i64>,
+    /// Who recorded the decision (for shared team state attribution).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
 }
 
 /// Why JSON Lines couldn't be read as reviews. Nothing was imported.
@@ -107,12 +110,22 @@ impl Graph {
 
     /// Every review, in key order.
     pub fn reviews(&self) -> rusqlite::Result<Vec<Review>> {
-        let mut statement = self.conn.prepare(
-            "SELECT src, dst, rel, decision, reason, strikes, decided_at
-             FROM reviews ORDER BY src, dst, rel",
-        )?;
-        let rows = statement.query_map([], review_row)?;
-        rows.collect()
+        let with_reviewer = has_column(&self.conn, "reviews", "reviewer")?;
+        if with_reviewer {
+            let mut statement = self.conn.prepare(
+                "SELECT src, dst, rel, decision, reason, strikes, decided_at, reviewer
+                 FROM reviews ORDER BY src, dst, rel",
+            )?;
+            let rows = statement.query_map([], review_row_with_reviewer)?;
+            rows.collect()
+        } else {
+            let mut statement = self.conn.prepare(
+                "SELECT src, dst, rel, decision, reason, strikes, decided_at
+                 FROM reviews ORDER BY src, dst, rel",
+            )?;
+            let rows = statement.query_map([], review_row)?;
+            rows.collect()
+        }
     }
 
     /// Adds `reviews`, in one transaction. A row already here is replaced
@@ -125,29 +138,56 @@ impl Graph {
     /// count stands.
     pub fn import_reviews(&self, reviews: &[Review]) -> rusqlite::Result<()> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let mut insert = tx.prepare(
-            "INSERT INTO reviews (src, dst, rel, decision, reason, strikes, decided_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(src, dst, rel) DO UPDATE SET decision = excluded.decision,
-                 reason = excluded.reason,
-                 strikes = CASE WHEN ifnull(excluded.decided_at, 0) = ifnull(reviews.decided_at, 0)
-                     THEN min(ifnull(reviews.strikes, 0), excluded.strikes)
-                     ELSE excluded.strikes END,
-                 decided_at = excluded.decided_at
-             WHERE ifnull(excluded.decided_at, 0) >= ifnull(reviews.decided_at, 0)",
-        )?;
-        for r in reviews {
-            insert.execute(params![
-                r.src,
-                r.dst,
-                r.rel,
-                r.decision,
-                r.reason,
-                r.strikes,
-                r.decided_at
-            ])?;
+        let with_reviewer = has_column(&tx, "reviews", "reviewer")?;
+        if with_reviewer {
+            let mut insert = tx.prepare(
+                "INSERT INTO reviews (src, dst, rel, decision, reason, strikes, decided_at, reviewer)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(src, dst, rel) DO UPDATE SET decision = excluded.decision,
+                     reason = excluded.reason,
+                     strikes = CASE WHEN ifnull(excluded.decided_at, 0) = ifnull(reviews.decided_at, 0)
+                         THEN min(ifnull(reviews.strikes, 0), excluded.strikes)
+                         ELSE excluded.strikes END,
+                     decided_at = excluded.decided_at,
+                     reviewer = coalesce(excluded.reviewer, reviews.reviewer)
+                 WHERE ifnull(excluded.decided_at, 0) >= ifnull(reviews.decided_at, 0)",
+            )?;
+            for r in reviews {
+                insert.execute(params![
+                    r.src,
+                    r.dst,
+                    r.rel,
+                    r.decision,
+                    r.reason,
+                    r.strikes,
+                    r.decided_at,
+                    r.reviewer
+                ])?;
+            }
+        } else {
+            let mut insert = tx.prepare(
+                "INSERT INTO reviews (src, dst, rel, decision, reason, strikes, decided_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(src, dst, rel) DO UPDATE SET decision = excluded.decision,
+                     reason = excluded.reason,
+                     strikes = CASE WHEN ifnull(excluded.decided_at, 0) = ifnull(reviews.decided_at, 0)
+                         THEN min(ifnull(reviews.strikes, 0), excluded.strikes)
+                         ELSE excluded.strikes END,
+                     decided_at = excluded.decided_at
+                 WHERE ifnull(excluded.decided_at, 0) >= ifnull(reviews.decided_at, 0)",
+            )?;
+            for r in reviews {
+                insert.execute(params![
+                    r.src,
+                    r.dst,
+                    r.rel,
+                    r.decision,
+                    r.reason,
+                    r.strikes,
+                    r.decided_at
+                ])?;
+            }
         }
-        drop(insert);
         tx.commit()
     }
 }
@@ -174,6 +214,20 @@ fn review_row(row: &Row<'_>) -> rusqlite::Result<Review> {
         reason: row.get(4)?,
         strikes: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
         decided_at: row.get(6)?,
+        reviewer: None,
+    })
+}
+
+fn review_row_with_reviewer(row: &Row<'_>) -> rusqlite::Result<Review> {
+    Ok(Review {
+        src: row.get(0)?,
+        dst: row.get(1)?,
+        rel: row.get(2)?,
+        decision: row.get(3)?,
+        reason: row.get(4)?,
+        strikes: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+        decided_at: row.get(6)?,
+        reviewer: row.get(7)?,
     })
 }
 

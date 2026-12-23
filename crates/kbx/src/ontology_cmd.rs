@@ -1,6 +1,5 @@
 //! `kbx ontology`: infer, inspect health, and diff ontology schemas.
 
-use std::env;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,8 +11,8 @@ use kbx_core::{
     ontology_health, write_atomic,
 };
 use kbx_judge::{
-    Judge as Backend, JudgeId, SYSTEM_PROMPT, backend, backends, first_ready, pair_prompt_hash,
-    propose_ontology,
+    Judge as Backend, JudgeId, SYSTEM_PROMPT, backend_in_state, backends_in_state, first_ready,
+    pair_prompt_hash, propose_ontology,
 };
 use tokio::runtime;
 
@@ -69,7 +68,7 @@ pub enum OutputFormat {
 }
 
 pub fn run(command: OntologyCommand) -> Result<ExitCode, Box<dyn Error>> {
-    let project = Project::discover(&env::current_dir()?)?;
+    let project = crate::discover_project()?;
     match command {
         OntologyCommand::Infer {
             min_count,
@@ -176,6 +175,7 @@ fn write_ontology_file(dest: &Path, bytes: &[u8]) -> Result<(), Box<dyn Error>> 
 
 fn pick_backend(project: &Project, choice: Judge) -> Result<Box<dyn Backend>, Box<dyn Error>> {
     let vault = Some(project.vault.as_path());
+    let state = Some(project.state_dir.as_path());
     let named = match choice {
         Judge::None => {
             return Err("`--propose` requires a judge backend; drop `--judge none`".into());
@@ -194,8 +194,8 @@ fn pick_backend(project: &Project, choice: Judge) -> Result<Box<dyn Backend>, Bo
         }
     };
     let candidates: Vec<Box<dyn Backend>> = match named {
-        Some(id) => vec![backend(id, &project.config.judge, vault)],
-        None => backends(&project.config.judge, vault),
+        Some(id) => vec![backend_in_state(id, &project.config.judge, vault, state)],
+        None => backends_in_state(&project.config.judge, vault, state),
     };
     let rt = runtime::Builder::new_current_thread()
         .enable_all()
@@ -207,8 +207,7 @@ fn pick_backend(project: &Project, choice: Judge) -> Result<Box<dyn Backend>, Bo
 }
 
 fn run_health(project: &Project, format: OutputFormat) -> Result<ExitCode, Box<dyn Error>> {
-    let yaml = fs::read_to_string(&project.ontology)
-        .map_err(|e| format!("{}: {e}", project.ontology.display()))?;
+    let yaml = crate::read_ontology(project)?;
     let ontology = Ontology::parse(&yaml)?;
     if !project.graph.is_file() {
         return Err("the vault has no index yet; run `kbx index`".into());

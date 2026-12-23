@@ -1,7 +1,6 @@
 //! `kbx watch`: keep the index current as notes are saved (§8).
 
 use std::collections::BTreeSet;
-use std::env;
 use std::error::Error;
 use std::fs;
 use std::mem;
@@ -10,14 +9,16 @@ use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
-use kbx_core::{CONFIG_FILE, Exclusions, Graph, IndexOptions, Project, index_vault, is_note_path};
+use kbx_core::{
+    CONFIG_FILE, Exclusions, Graph, IndexOptions, Project, Search, index_vault, is_note_path,
+};
 use notify::event::{EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{DebouncedEvent, Debouncer, RecommendedCache, new_debouncer};
 use tracing::warn;
 
 use crate::embedding::Embed;
-use crate::{LintFormat, lint_project, print_index_report, read_ontology, suggest};
+use crate::{LintFormat, builtin, lint_project, print_index_report, read_ontology, suggest};
 
 /// How soon to try a whole-vault pass again after something failed.
 const RETRY: Duration = Duration::from_secs(5);
@@ -31,7 +32,7 @@ pub struct Options {
 }
 
 pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
-    let project = Project::discover(&env::current_dir()?)?;
+    let project = crate::discover_project()?;
     let (sender, events) = mpsc::channel();
     // The debouncer ages each event on its own, so a burst longer than its
     // timeout comes out in pieces. It only thins the events: `Timers` waits for
@@ -247,19 +248,17 @@ fn since_last_write(paths: &BTreeSet<PathBuf>, window: Duration) -> Option<Durat
     written.filter_map(quiet).min()
 }
 
-/// The rule as `kbx.toml` and the `.gitignore` files now have it. They can change
-/// while `project`, read at the start, stays as it was.
+/// The rule as `kbx.toml` and the `.gitignore`/`.syncignore` files now have it.
 fn current_exclusions(project: &Project) -> Result<Exclusions, Box<dyn Error>> {
-    Ok(Project::load(&project.config_file)?.exclusions()?)
+    Ok(project.reload()?.exclusions()?)
 }
 
-/// Indexes `paths`, or the whole vault if there are none, and lints what
-/// changed. Says whether anything did. Re-reads everything each time: `kbx.toml`
-/// and the ontology may have been edited and the database deleted, as a cache
-/// can be.
+/// Indexes `paths`, or the whole vault if there are none, refreshes the
+/// keyword search index, and lints what changed. Says whether anything did.
 fn update(project: &Project, paths: Vec<PathBuf>) -> Result<bool, Box<dyn Error>> {
-    let project = &Project::load(&project.config_file)?;
+    let project = &project.reload()?;
     let ontology = read_ontology(project)?;
+    project.ensure_state_dir()?;
     let mut graph = Graph::open(&project.graph)?;
     let options = IndexOptions {
         paths: paths.clone(),
@@ -276,6 +275,13 @@ fn update(project: &Project, paths: Vec<PathBuf>) -> Result<bool, Box<dyn Error>
         &defaults,
         &options,
     )?;
+
+    if project.config.backend() == Search::Builtin
+        && report.notes > 0
+        && let Err(error) = builtin::sync_keywords(project, &graph)
+    {
+        warn!("could not refresh keyword search index: {error}");
+    }
 
     // A note that fails has no hash to compare, so it counts only when an
     // event names it. Otherwise every reconcile would report it again.
@@ -324,7 +330,7 @@ fn changed_paths(
 
 fn changes_exclusions(path: &Path) -> bool {
     path.file_name()
-        .is_some_and(|name| name == ".gitignore" || name == CONFIG_FILE)
+        .is_some_and(|name| name == ".gitignore" || name == ".syncignore" || name == CONFIG_FILE)
 }
 
 /// A note, or a folder that appeared or moved, whose notes raise no events of

@@ -342,7 +342,19 @@ pub fn accept(
     cid: &str,
     decision: Decision<'_>,
 ) -> Result<Accepted, ReviewError> {
-    accept_with(g, vault, ontology, cid, decision, None)
+    accept_with_reviewer(g, vault, ontology, cid, decision, None)
+}
+
+/// As [`accept`], attributing the review decision to `reviewer`.
+pub fn accept_with_reviewer(
+    g: &Graph,
+    vault: &Path,
+    ontology: &Ontology,
+    cid: &str,
+    decision: Decision<'_>,
+    reviewer: Option<&str>,
+) -> Result<Accepted, ReviewError> {
+    accept_with(g, vault, ontology, cid, decision, reviewer, None)
 }
 
 /// Records an acceptance with [`accept`]'s checks and adds what it would write
@@ -358,7 +370,20 @@ pub fn accept_unwritten(
     decision: Decision<'_>,
     preview: &mut Preview,
 ) -> Result<Accepted, ReviewError> {
-    accept_with(g, vault, ontology, cid, decision, Some(preview))
+    accept_unwritten_with_reviewer(g, vault, ontology, cid, decision, None, preview)
+}
+
+/// As [`accept_unwritten`], attributing the review decision to `reviewer`.
+pub fn accept_unwritten_with_reviewer(
+    g: &Graph,
+    vault: &Path,
+    ontology: &Ontology,
+    cid: &str,
+    decision: Decision<'_>,
+    reviewer: Option<&str>,
+    preview: &mut Preview,
+) -> Result<Accepted, ReviewError> {
+    accept_with(g, vault, ontology, cid, decision, reviewer, Some(preview))
 }
 
 fn accept_with(
@@ -367,6 +392,7 @@ fn accept_with(
     ontology: &Ontology,
     cid: &str,
     decision: Decision<'_>,
+    reviewer: Option<&str>,
     preview: Option<&mut Preview>,
 ) -> Result<Accepted, ReviewError> {
     let tx = Transaction::new_unchecked(&g.conn, TransactionBehavior::Immediate)?;
@@ -394,6 +420,7 @@ fn accept_with(
         Accepting {
             rel: &rel,
             reason: decision.reason,
+            reviewer,
             as_written: false,
             model_direction,
             preview,
@@ -407,6 +434,7 @@ fn accept_with(
 struct Accepting<'a> {
     rel: &'a str,
     reason: Option<&'a str>,
+    reviewer: Option<&'a str>,
     /// The relation already reads from the candidate's `src`, because a person
     /// put it there, so the schema can refuse that but not turn it around.
     as_written: bool,
@@ -532,6 +560,7 @@ fn write_accepted(
             (&from.note.id, &to.note.id, key.name),
             "accept",
             accepting.reason,
+            accepting.reviewer,
             0,
         )?;
     }
@@ -561,7 +590,7 @@ fn write_accepted(
                 src_section: section_of(from).map(String::from),
                 dst_section: section_of(to).map(String::from),
             };
-            accepted::hold(tx, ontology, &relation, now())?;
+            accepted::hold(tx, ontology, &relation, now(), accepting.reviewer)?;
         }
         for (file, text) in changes {
             preview.add(file, text);
@@ -679,11 +708,29 @@ pub fn reject(
     cid: &str,
     decision: Decision<'_>,
 ) -> Result<Rejected, ReviewError> {
+    reject_with_reviewer(g, ontology, cid, decision, None)
+}
+
+/// As [`reject`], attributing the decision to `reviewer`.
+pub fn reject_with_reviewer(
+    g: &Graph,
+    ontology: &Ontology,
+    cid: &str,
+    decision: Decision<'_>,
+    reviewer: Option<&str>,
+) -> Result<Rejected, ReviewError> {
     let tx = Transaction::new_unchecked(&g.conn, TransactionBehavior::Immediate)?;
     let candidate = Candidate::load(&tx, cid)?;
     let (src, dst, rel) = decided_rel(&tx, ontology, &candidate, decision)?;
     withdraw(&tx, ontology, &candidate)?;
-    record(&tx, (&src, &dst, &rel), "reject", decision.reason, 1)?;
+    record(
+        &tx,
+        (&src, &dst, &rel),
+        "reject",
+        decision.reason,
+        reviewer,
+        1,
+    )?;
     tx.execute("DELETE FROM candidates WHERE cid = ?", [cid])?;
     let strikes = strike_totals(&tx)?
         .get(&ordered(&src, &dst))
@@ -706,11 +753,29 @@ pub fn defer(
     cid: &str,
     decision: Decision<'_>,
 ) -> Result<Deferred, ReviewError> {
+    defer_with_reviewer(g, ontology, cid, decision, None)
+}
+
+/// As [`defer`], attributing the decision to `reviewer`.
+pub fn defer_with_reviewer(
+    g: &Graph,
+    ontology: &Ontology,
+    cid: &str,
+    decision: Decision<'_>,
+    reviewer: Option<&str>,
+) -> Result<Deferred, ReviewError> {
     let tx = Transaction::new_unchecked(&g.conn, TransactionBehavior::Immediate)?;
     let candidate = Candidate::load(&tx, cid)?;
     let (src, dst, rel) = decided_rel(&tx, ontology, &candidate, decision)?;
     withdraw(&tx, ontology, &candidate)?;
-    record(&tx, (&src, &dst, &rel), "defer", decision.reason, 0)?;
+    record(
+        &tx,
+        (&src, &dst, &rel),
+        "defer",
+        decision.reason,
+        reviewer,
+        0,
+    )?;
     tx.commit()?;
     Ok(Deferred { src, dst, rel })
 }
@@ -895,16 +960,18 @@ fn record(
     (src, dst, rel): (&str, &str, &str),
     decision: &str,
     reason: Option<&str>,
+    reviewer: Option<&str>,
     strikes: i64,
 ) -> rusqlite::Result<()> {
     let now = now();
     tx.execute(
-        "INSERT INTO reviews (src, dst, rel, decision, reason, strikes, decided_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO reviews (src, dst, rel, decision, reason, strikes, decided_at, reviewer)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(src, dst, rel) DO UPDATE SET decision = excluded.decision,
              reason = excluded.reason, strikes = strikes + excluded.strikes,
-             decided_at = excluded.decided_at",
-        params![src, dst, rel, decision, reason, strikes, now],
+             decided_at = excluded.decided_at,
+             reviewer = coalesce(excluded.reviewer, reviews.reviewer)",
+        params![src, dst, rel, decision, reason, strikes, now, reviewer],
     )?;
     Ok(())
 }

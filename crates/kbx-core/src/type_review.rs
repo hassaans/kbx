@@ -226,6 +226,30 @@ pub fn accept_type(
     reason: Option<&str>,
     write_frontmatter: bool,
 ) -> Result<TypeAcceptOutcome, TypeReviewError> {
+    accept_type_with_reviewer(
+        g,
+        vault,
+        ontology,
+        note_id,
+        class_override,
+        reason,
+        None,
+        write_frontmatter,
+    )
+}
+
+/// As [`accept_type`], attributing the decision to `reviewer`.
+#[allow(clippy::too_many_arguments)]
+pub fn accept_type_with_reviewer(
+    g: &Graph,
+    vault: &Path,
+    ontology: &Ontology,
+    note_id: &str,
+    class_override: Option<&str>,
+    reason: Option<&str>,
+    reviewer: Option<&str>,
+    write_frontmatter: bool,
+) -> Result<TypeAcceptOutcome, TypeReviewError> {
     let conn = g.connection();
     let path: String = conn
         .query_row("SELECT path FROM files WHERE id = ?", [note_id], |r| {
@@ -280,18 +304,18 @@ pub fn accept_type(
     let now = unix_now();
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     tx.execute(
-        "INSERT OR REPLACE INTO type_reviews (note_id, class, decision, reason, decided_at)
-         VALUES (?, ?, 'accept', ?, ?)",
-        params![note_id, canonical, reason, now],
+        "INSERT OR REPLACE INTO type_reviews (note_id, class, decision, reason, decided_at, reviewer)
+         VALUES (?, ?, 'accept', ?, ?, ?)",
+        params![note_id, canonical, reason, now, reviewer],
     )?;
     tx.execute("DELETE FROM type_proposals WHERE note_id = ?", [note_id])?;
     if write_frontmatter {
         tx.execute("DELETE FROM accepted_types WHERE note_id = ?", [note_id])?;
     } else {
         tx.execute(
-            "INSERT OR REPLACE INTO accepted_types (note_id, class, decided_at)
-             VALUES (?, ?, ?)",
-            params![note_id, canonical, now],
+            "INSERT OR REPLACE INTO accepted_types (note_id, class, decided_at, reviewer)
+             VALUES (?, ?, ?, ?)",
+            params![note_id, canonical, now, reviewer],
         )?;
     }
     tx.execute(
@@ -316,6 +340,18 @@ pub fn reject_type(
     note_id: &str,
     class_override: Option<&str>,
     reason: Option<&str>,
+) -> Result<(String, String), TypeReviewError> {
+    reject_type_with_reviewer(g, ontology, note_id, class_override, reason, None)
+}
+
+/// As [`reject_type`], attributing the decision to `reviewer`.
+pub fn reject_type_with_reviewer(
+    g: &Graph,
+    ontology: &Ontology,
+    note_id: &str,
+    class_override: Option<&str>,
+    reason: Option<&str>,
+    reviewer: Option<&str>,
 ) -> Result<(String, String), TypeReviewError> {
     let conn = g.connection();
     let exists: Option<String> = conn
@@ -357,9 +393,9 @@ pub fn reject_type(
     let now = unix_now();
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     tx.execute(
-        "INSERT OR REPLACE INTO type_reviews (note_id, class, decision, reason, decided_at)
-         VALUES (?, ?, 'reject', ?, ?)",
-        params![note_id, canonical, reason, now],
+        "INSERT OR REPLACE INTO type_reviews (note_id, class, decision, reason, decided_at, reviewer)
+         VALUES (?, ?, 'reject', ?, ?, ?)",
+        params![note_id, canonical, reason, now, reviewer],
     )?;
     tx.execute("DELETE FROM type_proposals WHERE note_id = ?", [note_id])?;
     let removed_accepted = tx.execute(

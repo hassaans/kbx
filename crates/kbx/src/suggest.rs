@@ -1,8 +1,6 @@
 //! `kbx suggest`: run the generators and store what they find.
 
-use std::env;
 use std::error::Error;
-use std::fs;
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -18,9 +16,9 @@ use kbx_gen::{
     generators_with_options, place_sections, store, suggest, suggest_types, vault_state,
 };
 use kbx_judge::{
-    Availability, Judge as Backend, JudgeContext, JudgeId, Plan, Tally, backend, backends,
-    confirm_type_proposals_budgeted, first_ready, judge_all, judge_cascading, pending,
-    pinned_backends, route, view_tokens, views,
+    Availability, Judge as Backend, JudgeContext, JudgeId, Plan, Tally, backend_in_state,
+    backends_in_state, confirm_type_proposals_budgeted, first_ready, judge_all, judge_cascading,
+    pending, pinned_backends_in_state, route, view_tokens, views,
 };
 use tokio::runtime;
 use tracing::warn;
@@ -31,9 +29,6 @@ use crate::{builtin, qmd};
 /// Pairs per judge call (§6.3). Below this, start-up and the prefix dominate
 /// what a call costs; above it, one failure loses more.
 const BATCH_SIZES: RangeInclusive<usize> = 10..=25;
-
-/// What `qmd query` found, next to the graph. See `docs/embedding-cache.md`.
-const SEARCH_CACHE: &str = "search-cache.sqlite";
 
 /// Who judges the candidates.
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -74,15 +69,17 @@ pub struct Options {
 }
 
 pub fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
-    let project = Project::discover(&env::current_dir()?)?;
+    let project = crate::discover_project()?;
     if options.stage {
         crate::review::require_frontmatter(&project, "`kbx suggest --stage`")?;
     }
     let size = batch_size(&project, options.batch)?;
-    let yaml = fs::read_to_string(&project.ontology)
-        .map_err(|error| format!("{}: {error}", project.ontology.display()))?;
+    let yaml = crate::read_ontology(&project)?;
     let ontology = Ontology::parse(&yaml)?;
     let read_only = options.dry_run || options.eval;
+    if !read_only {
+        project.ensure_state_dir()?;
+    }
     let mut graph = if read_only {
         Graph::open_read_only(&project.graph)?
     } else {
@@ -371,7 +368,7 @@ pub fn batch_size(project: &Project, batch: Option<usize>) -> Result<usize, Box<
 /// only warns. An index named in `kbx.toml` changes without kbx, so whatever it
 /// found holds only while its counts do.
 fn search_cache(project: &Project, status: &qmd::Status, read_only: bool) -> Option<SearchCache> {
-    let path = project.graph.with_file_name(SEARCH_CACHE);
+    let path = project.search_cache();
     let source = match project.config.qmd.index {
         Some(_) => format!("{}\n{}", status.models, status.index),
         None => status.models.clone(),
@@ -498,6 +495,7 @@ fn eligible(
     project: &Project,
 ) -> (Backends, Backends, Option<JudgeId>) {
     let vault = Some(project.vault.as_path());
+    let state = Some(project.state_dir.as_path());
     let named = match choice {
         Judge::None => return (Vec::new(), Vec::new(), None),
         Judge::Auto => None,
@@ -509,10 +507,14 @@ fn eligible(
         Judge::Classifier => Some(JudgeId::Classifier),
     };
     match named {
-        Some(id) => (vec![backend(id, config, vault)], Vec::new(), named),
+        Some(id) => (
+            vec![backend_in_state(id, config, vault, state)],
+            Vec::new(),
+            named,
+        ),
         None => (
-            backends(config, vault),
-            pinned_backends(config, vault),
+            backends_in_state(config, vault, state),
+            pinned_backends_in_state(config, vault, state),
             None,
         ),
     }

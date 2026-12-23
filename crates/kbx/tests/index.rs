@@ -398,6 +398,7 @@ fn the_database_has_the_section_4_schema_in_wal_mode() {
                 "reason",
                 "strikes",
                 "decided_at",
+                "reviewer",
             ],
         ),
         ("meta", &["k", "v"]),

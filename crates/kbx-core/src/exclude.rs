@@ -30,7 +30,24 @@ pub const DEFAULT_EXCLUDE: [&str; 9] = [
     ".gnupg",
 ];
 
+/// Default exclusions for multi-cluster / workspace-backed vaults (adds
+/// `repos` and `worktrees` on top of [`DEFAULT_EXCLUDE`]).
+pub const DEFAULT_CLUSTER_EXCLUDE: [&str; 11] = [
+    "node_modules",
+    ".git",
+    ".obsidian",
+    ".kbx",
+    "credentials",
+    "secrets",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    "repos",
+    "worktrees",
+];
+
 const GITIGNORE: &str = ".gitignore";
+const SYNCIGNORE: &str = ".syncignore";
 
 /// A mask for a folder with no notes kbx may read. qmd takes no empty mask, and
 /// a hidden name is one that no note can have.
@@ -186,8 +203,8 @@ pub struct Exclusions {
     /// The `.gitignore` files above the vault, nearest first, up to the root of
     /// the repository it's in.
     above: Vec<Gitignore>,
-    /// Each folder's `.gitignore`, by path from the vault root.
-    folders: RefCell<HashMap<String, Rc<Gitignore>>>,
+    /// Each folder's `.gitignore` and `.syncignore`, by path from the vault root.
+    folders: RefCell<HashMap<String, Rc<(Gitignore, Gitignore)>>>,
 }
 
 impl Exclusions {
@@ -268,20 +285,34 @@ impl Exclusions {
         self.included.covers(path, is_dir)
     }
 
-    /// What the `.gitignore` files say about `path` itself, given that the
-    /// folders it's in aren't ignored.
+    /// What the `.gitignore` and `.syncignore` files say about `path` itself,
+    /// given that the folders it's in aren't ignored. `.syncignore` and
+    /// `.gitignore` are evaluated independently so a `!` negation in
+    /// `.gitignore` cannot expose a path blocked by `.syncignore`.
     pub(crate) fn gitignored(&self, path: &str, is_dir: bool) -> Option<Excluded> {
         let absolute = self.root.join(path);
-        let folders = path.rmatch_indices('/').map(|(at, _)| &path[..at]);
-        for folder in folders.chain([""]) {
-            let file = self.in_folder(folder);
-            match self.ignored(&file, &absolute, is_dir) {
+        let folders: Vec<&str> = path
+            .rmatch_indices('/')
+            .map(|(at, _)| &path[..at])
+            .chain([""])
+            .collect();
+        for &folder in &folders {
+            let files = self.in_folder(folder);
+            match self.ignored(&files.1, &absolute, is_dir, SYNCIGNORE) {
+                Some(Some(excluded)) => return Some(excluded),
+                Some(None) => break,
+                None => continue,
+            }
+        }
+        for &folder in &folders {
+            let files = self.in_folder(folder);
+            match self.ignored(&files.0, &absolute, is_dir, GITIGNORE) {
                 Some(answer) => return answer,
                 None => continue,
             }
         }
         for file in &self.above {
-            if let Some(answer) = self.ignored(file, &absolute, is_dir) {
+            if let Some(answer) = self.ignored(file, &absolute, is_dir, GITIGNORE) {
                 return answer;
             }
         }
@@ -301,23 +332,35 @@ impl Exclusions {
 
     /// What `file` says about a path, if anything. The nearest file with an
     /// opinion wins, so `Some(None)` is a path it brought back with `!`.
-    fn ignored(&self, file: &Gitignore, path: &Path, is_dir: bool) -> Option<Option<Excluded>> {
+    fn ignored(
+        &self,
+        file: &Gitignore,
+        path: &Path,
+        is_dir: bool,
+        fallback_name: &str,
+    ) -> Option<Option<Excluded>> {
         match file.matched(path, is_dir) {
             Match::None => None,
             Match::Whitelist(_) => Some(None),
             Match::Ignore(glob) => {
-                let from = glob.from().unwrap_or(Path::new(GITIGNORE));
+                let from = glob.from().unwrap_or(Path::new(fallback_name));
                 let from = from.strip_prefix(&self.root).unwrap_or(from);
                 Some(Some(Excluded::Ignored(slash_path(from))))
             }
         }
     }
 
-    fn in_folder(&self, folder: &str) -> Rc<Gitignore> {
+    fn in_folder(&self, folder: &str) -> Rc<(Gitignore, Gitignore)> {
         let mut folders = self.folders.borrow_mut();
         let file = folders.entry(folder.to_string());
-        file.or_insert_with(|| Rc::new(gitignore_in(&self.root.join(folder))))
-            .clone()
+        file.or_insert_with(|| {
+            let dir = self.root.join(folder);
+            Rc::new((
+                ignore_file_in(&dir, GITIGNORE),
+                ignore_file_in(&dir, SYNCIGNORE),
+            ))
+        })
+        .clone()
     }
 
     /// A glob for the markdown under `folder`, from `folder`, for qmd, which
@@ -496,9 +539,9 @@ fn escape_glob(name: &str) -> String {
     escaped
 }
 
-fn gitignore_in(dir: &Path) -> Gitignore {
+fn ignore_file_in(dir: &Path, filename: &str) -> Gitignore {
     let mut file = GitignoreBuilder::new(dir);
-    let path = dir.join(GITIGNORE);
+    let path = dir.join(filename);
     if path.is_file()
         && let Some(error) = file.add(&path)
     {
@@ -509,6 +552,10 @@ fn gitignore_in(dir: &Path) -> Gitignore {
         warn!("{}: {error}", path.display());
         Gitignore::empty()
     })
+}
+
+fn gitignore_in(dir: &Path) -> Gitignore {
+    ignore_file_in(dir, GITIGNORE)
 }
 
 /// The `.gitignore` files from the folder above `root` up to the repository's
@@ -914,5 +961,28 @@ mod tests {
         let rules = with_include(&dir, &[], &["kept/keep*.md"]);
         assert_eq!(rules.note_mask("kept").levels, Some(0));
         assert_eq!(rules.restored_folders(), ["kept"]);
+    }
+
+    #[test]
+    fn syncignore_excludes_paths_and_cannot_be_bypassed_by_gitignore_negation() {
+        let dir = TempDir::new().unwrap();
+        write(&dir, ".syncignore", "private/\n*.secret.md\n");
+        write(&dir, ".gitignore", "!private/\n!keep.secret.md\n");
+        let rules = rules(&dir, &[]);
+        assert_eq!(
+            rules.why("private/a.md", false),
+            Some(Excluded::Ignored(".syncignore".to_string()))
+        );
+        assert_eq!(
+            rules.why("sub/keep.secret.md", false),
+            Some(Excluded::Ignored(".syncignore".to_string()))
+        );
+        assert_eq!(rules.why("public/a.md", false), None);
+
+        write(&dir, "nested/.syncignore", "local/\n");
+        assert_eq!(
+            rules.why("nested/local/b.md", false),
+            Some(Excluded::Ignored("nested/.syncignore".to_string()))
+        );
     }
 }
