@@ -161,6 +161,22 @@ jobs:
             cache_dir="$HOME/Library/Caches/kbx/release-target"
           else
             cache_dir="$HOME/.cache/kbx/release-target"
+            mkdir -p "$HOME/.cache"
+            rm -rf "$cache_dir/package"
+            avail_kb=$(df -Pk "$HOME/.cache" | awk 'NR==2 {print $4}')
+            if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 6291456 ]; then
+              echo "Low free space on $HOME/.cache (${avail_kb} KB); pruning kbx debug caches."
+              rm -rf "$HOME/.cache/kbx/ci-target" "$cache_dir/debug"
+              avail_kb=$(df -Pk "$HOME/.cache" | awk 'NR==2 {print $4}')
+              if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 4194304 ]; then
+                echo "Still low free space (${avail_kb} KB); pruning other kbx release target caches."
+                for d in "$cache_dir"/*-*; do
+                  [ -d "$d" ] || continue
+                  [ "$(basename "$d")" = "${{ matrix.target }}" ] && continue
+                  rm -rf "$d"
+                done
+              fi
+            fi
             [ -d "/opt/zig" ] && echo "/opt/zig" >> "$GITHUB_PATH"
             llvm_bin=""
             for d in /usr/lib/llvm-*/bin; do
@@ -210,7 +226,12 @@ jobs:
             can_run=1
           fi
           if [ "$can_run" -eq 1 ]; then
-            cargo test --release --workspace --locked --target "${{ matrix.target }}"
+            if [ "${{ matrix.os }}" = "linux" ]; then
+              # Bound parallel release-test linking on container runners to avoid OOM/ENOSPC kills.
+              CARGO_BUILD_JOBS=2 cargo test --release --workspace --locked --target "${{ matrix.target }}"
+            else
+              cargo test --release --workspace --locked --target "${{ matrix.target }}"
+            fi
             KBX_BINARY="${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release/kbx${{ matrix.extension }}" \
               node --test "npm/test/*.test.js"
           else
@@ -313,16 +334,29 @@ jobs:
     env:
       # gemm-f16 0.19.0 inline NEON fp16 asm needs +fp16 in unoptimized aarch64-linux builds on Rust 1.100+.
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C target-feature=+fp16
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Persistent local Cargo cache
         run: |
-          mkdir -p "$HOME/.cache/kbx/release-target"
-          echo "CARGO_TARGET_DIR=$HOME/.cache/kbx/release-target" >> "$GITHUB_ENV"
+          cache_dir="$HOME/.cache/kbx/release-target"
+          mkdir -p "$HOME/.cache"
+          rm -rf "$cache_dir/package"
+          avail_kb=$(df -Pk "$HOME/.cache" | awk 'NR==2 {print $4}')
+          if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 6291456 ]; then
+            echo "Low free space on $HOME/.cache (${avail_kb} KB); pruning kbx debug caches."
+            rm -rf "$HOME/.cache/kbx/ci-target" "$cache_dir/debug"
+          fi
+          mkdir -p "$cache_dir"
+          echo "CARGO_TARGET_DIR=$cache_dir" >> "$GITHUB_ENV"
       - run: rustup toolchain install
       - run: cargo package --workspace --locked
+      - name: Clean unpacked crate verification tree
+        if: always()
+        run: rm -rf "$HOME/.cache/kbx/release-target/package"
 
   github-release:
     needs: [preflight, build, pack, package-crates]
