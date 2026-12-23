@@ -41,6 +41,11 @@ const TYPE_DEFAULTS: &str = "type_defaults_hash";
 /// place without reparsing files.
 const EXTRACTION_HASH: &str = "extraction_hash";
 
+/// Optimistic pre-lock preparation attempts before falling back to preparing
+/// inside the `Immediate` write transaction to guarantee progress under heavy
+/// writer contention.
+const MAX_OPTIMISTIC_ATTEMPTS: usize = 3;
+
 /// How many paths a run keeps for each cause.
 const EXAMPLES: usize = 3;
 
@@ -177,6 +182,12 @@ pub enum IndexError {
     /// `exclude` could not be read.
     #[error(transparent)]
     Exclude(#[from] ExcludeError),
+    /// Too many indexed notes vanished in a single incremental run (guard
+    /// against transient mounts / File Provider errors wiping the graph).
+    #[error(
+        "refusing to remove {gone} of {existing} indexed notes in one incremental run; pass `--full` if intentional"
+    )]
+    MassDeletion { gone: usize, existing: usize },
 }
 
 /// How the index compares with what a run would build from now.
@@ -239,19 +250,161 @@ pub fn index_vault(
     defaults: &TypeDefaults,
     options: &IndexOptions,
 ) -> Result<IndexReport, IndexError> {
+    index_vault_with_hook(
+        graph,
+        vault,
+        ontology_yaml,
+        exclusions,
+        defaults,
+        options,
+        |_| {},
+    )
+}
+
+fn index_vault_with_hook(
+    graph: &mut Graph,
+    vault: &Path,
+    ontology_yaml: &str,
+    exclusions: &Exclusions,
+    defaults: &TypeDefaults,
+    options: &IndexOptions,
+    mut after_prepare: impl FnMut(usize),
+) -> Result<IndexReport, IndexError> {
     let ontology = Ontology::parse(ontology_yaml)?;
     let ontology_hash = sha256(ontology_yaml.as_bytes());
-    let tx = graph
-        .conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-
     let types_hash = defaults_hash(defaults);
     let extraction_hash = sha256(ontology.extraction_fingerprint().as_bytes());
-    let pipeline_changed = meta(&tx, "pipeline_version")?.is_some_and(|v| v != PIPELINE_VERSION);
+
+    let mut attempt = 0;
+    let (mut report, whole_vault, unreadable_dirs) = loop {
+        if attempt >= MAX_OPTIMISTIC_ATTEMPTS {
+            // Contention fallback: serialize snapshot, walk, and parsing inside
+            // the write transaction so repeated concurrent writers cannot livelock.
+            let tx = graph
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let snapshot = read_snapshot(&tx, &types_hash, &extraction_hash)?;
+            let prep = prepare_vault_batch(vault, exclusions, defaults, options, &snapshot)?;
+            let whole_vault = prep.whole_vault;
+            let unreadable_dirs = prep.unreadable_dirs.clone();
+            let report = apply_vault_batch(
+                &tx,
+                vault,
+                &ontology,
+                &ontology_hash,
+                &extraction_hash,
+                &types_hash,
+                &snapshot,
+                prep,
+            )?;
+            tx.commit()?;
+            break (report, whole_vault, unreadable_dirs);
+        }
+
+        // Optimistic path: capture a consistent read snapshot and SQLite's
+        // cross-connection `data_version` BEFORE taking a write lock so the
+        // filesystem walk, stat checks, and file parsing never block writers.
+        let (gen_before, snapshot) = {
+            let rtx = graph
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let generation = read_generation(&rtx)?;
+            let snap = read_snapshot(&rtx, &types_hash, &extraction_hash)?;
+            (generation, snap)
+        };
+
+        let prep = prepare_vault_batch(vault, exclusions, defaults, options, &snapshot)?;
+        after_prepare(attempt);
+
+        let tx = graph
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let gen_now = read_generation(&tx)?;
+        if gen_now != gen_before {
+            // Another writer committed while we prepared outside the lock;
+            // discard our snapshot and retry so stale parsed content can never
+            // overwrite newer committed rows.
+            drop(tx);
+            attempt += 1;
+            continue;
+        }
+
+        let whole_vault = prep.whole_vault;
+        let unreadable_dirs = prep.unreadable_dirs.clone();
+        let report = apply_vault_batch(
+            &tx,
+            vault,
+            &ontology,
+            &ontology_hash,
+            &extraction_hash,
+            &types_hash,
+            &snapshot,
+            prep,
+        )?;
+        tx.commit()?;
+        break (report, whole_vault, unreadable_dirs);
+    };
+
+    // Excluded files are no news in a vault with notes, and the walk is only
+    // worth its cost here. A real failure is what to fix, however many are out.
+    if whole_vault && report.notes == 0 && report.left_out.is_empty() && unreadable_dirs.is_empty()
+    {
+        let mut files = Vec::new();
+        visible_notes(vault, "", &mut files);
+        files.sort();
+        for path in files {
+            if let Some(why) = exclusions.why(&path, false) {
+                report.leave_out(&path, Cause::Excluded(why.to_string()));
+            }
+        }
+    }
+    Ok(report)
+}
+
+struct Snapshot {
+    pipeline_changed: bool,
+    stale: bool,
+    existing_by_path: BTreeMap<String, Indexed>,
+}
+
+struct PreparedBatch {
+    whole_vault: bool,
+    rebuild: bool,
+    force: bool,
+    unreadable_dirs: BTreeSet<String>,
+    gone: Vec<String>,
+    prepared: Vec<(String, PreparedFile)>,
+}
+
+fn read_generation(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+}
+
+fn read_snapshot(
+    conn: &Connection,
+    types_hash: &str,
+    extraction_hash: &str,
+) -> rusqlite::Result<Snapshot> {
+    let pipeline_changed = meta(conn, "pipeline_version")?.is_some_and(|v| v != PIPELINE_VERSION);
     let stale = pipeline_changed
-        || meta(&tx, TYPE_DEFAULTS)?.is_some_and(|v| v != types_hash)
-        || meta(&tx, EXTRACTION_HASH)?.is_some_and(|v| v != extraction_hash);
-    let selection = if stale {
+        || meta(conn, TYPE_DEFAULTS)?.is_some_and(|v| v != types_hash)
+        || meta(conn, EXTRACTION_HASH)?.is_some_and(|v| v != extraction_hash);
+    let existing_by_path = load_indexed(conn)?;
+    Ok(Snapshot {
+        pipeline_changed,
+        stale,
+        existing_by_path,
+    })
+}
+
+fn prepare_vault_batch(
+    vault: &Path,
+    exclusions: &Exclusions,
+    defaults: &TypeDefaults,
+    options: &IndexOptions,
+    snapshot: &Snapshot,
+) -> Result<PreparedBatch, IndexError> {
+    let selection = if snapshot.stale {
         vec![Selected::whole_vault(vault)]
     } else {
         select(vault, &options.paths)?
@@ -259,16 +412,10 @@ pub fn index_vault(
     let whole_vault = selection
         .iter()
         .any(|selected| selected.relative.is_empty());
-    let rebuild = stale || (options.full && whole_vault);
-    if rebuild {
-        tx.execute_batch(
-            "DELETE FROM files; DELETE FROM aliases; DELETE FROM sections;
-             DELETE FROM blocks; DELETE FROM links; DELETE FROM edges;",
-        )?;
-    }
+    let rebuild = snapshot.stale || (options.full && whole_vault);
 
-    let mut run = Run::new(&tx, options.full, defaults, &ontology)?;
     let mut on_disk = BTreeSet::new();
+    let mut unreadable_dirs = BTreeSet::new();
     for selected in &selection {
         match fs::metadata(&selected.absolute) {
             Ok(metadata)
@@ -279,66 +426,134 @@ pub fn index_vault(
                 debug!("{}: excluded", selected.relative);
             }
             Ok(metadata) if metadata.is_dir() => {
-                walk(vault, &selected.relative, exclusions, &mut on_disk);
+                walk_tracking(
+                    vault,
+                    &selected.relative,
+                    exclusions,
+                    &mut on_disk,
+                    &mut unreadable_dirs,
+                );
             }
             Ok(_) if is_note_path(&selected.relative) => {
                 on_disk.insert(selected.relative.clone());
             }
             Ok(_) => {}
-            Err(_) if options.missing_ok || run.knows_under(&selected.relative) => {}
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                warn!("{}: {error}", selected.absolute.display());
+                unreadable_dirs.insert(selected.relative.clone());
+            }
+            Err(_)
+                if options.missing_ok
+                    || knows_under_map(&snapshot.existing_by_path, &selected.relative) => {}
             Err(_) => return Err(IndexError::NotFound(selected.absolute.clone())),
         }
     }
 
-    // Before anything is written, so a moved file's id is free for its new path.
+    if rebuild && unreadable_dirs.contains("") {
+        return Err(IndexError::Io(
+            vault.to_path_buf(),
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "vault root could not be read; refusing to rebuild",
+            ),
+        ));
+    }
+
     let selects = |path: &str| selection.iter().any(|s| s.contains(path));
-    let gone: Vec<String> = run
-        .by_path
+    let gone: Vec<String> = snapshot
+        .existing_by_path
         .keys()
-        .filter(|path| selects(path) && !on_disk.contains(*path))
+        .filter(|path| {
+            selects(path)
+                && !on_disk.contains(*path)
+                && !covered_by_unreadable(path, &unreadable_dirs)
+        })
         .cloned()
         .collect();
-    for path in gone {
-        run.forget(&path)?;
+
+    if whole_vault
+        && !rebuild
+        && !options.full
+        && snapshot.existing_by_path.len() >= 50
+        && gone.len() * 2 >= snapshot.existing_by_path.len()
+    {
+        return Err(IndexError::MassDeletion {
+            gone: gone.len(),
+            existing: snapshot.existing_by_path.len(),
+        });
     }
+
     // Process live paths before underscore and backup/archive paths so a live
     // note claims its id first rather than writing and immediately forgetting a
     // backup copy.
-    let mut ordered: Vec<&String> = on_disk.iter().collect();
+    let mut ordered: Vec<String> = on_disk.into_iter().collect();
     ordered.sort_by(|a, b| duplicate_rank(a).cmp(&duplicate_rank(b)));
-    for path in ordered {
-        run.index_file(vault, path)?;
+    let force = options.full || rebuild;
+    let prepared: Vec<(String, PreparedFile)> = ordered
+        .into_iter()
+        .map(|path| {
+            let known = (!rebuild)
+                .then(|| snapshot.existing_by_path.get(&path))
+                .flatten();
+            let outcome = prepare_file(vault, &path, known, force, defaults);
+            (path, outcome)
+        })
+        .collect();
+
+    Ok(PreparedBatch {
+        whole_vault,
+        rebuild,
+        force,
+        unreadable_dirs,
+        gone,
+        prepared,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_vault_batch(
+    tx: &Transaction<'_>,
+    vault: &Path,
+    ontology: &Ontology,
+    ontology_hash: &str,
+    extraction_hash: &str,
+    types_hash: &str,
+    snapshot: &Snapshot,
+    batch: PreparedBatch,
+) -> Result<IndexReport, IndexError> {
+    if batch.rebuild {
+        tx.execute_batch(
+            "DELETE FROM files; DELETE FROM aliases; DELETE FROM sections;
+             DELETE FROM blocks; DELETE FROM links; DELETE FROM edges;",
+        )?;
+    }
+
+    let mut run = Run::new(tx, batch.force, ontology)?;
+    if !batch.rebuild {
+        for path in batch.gone {
+            run.forget(&path)?;
+        }
+    }
+    for (path, item) in batch.prepared {
+        run.apply_prepared(vault, &path, item)?;
     }
 
     let dirty = run.dirty;
     let mut report = run.report;
-    report.rebuilt_for_upgrade = pipeline_changed;
-    if dirty || rebuild || meta(&tx, "ontology_hash")?.as_deref() != Some(&ontology_hash) {
-        relink(&tx, &ontology)?;
+    report.rebuilt_for_upgrade = snapshot.pipeline_changed;
+    if dirty || batch.rebuild || meta(tx, "ontology_hash")?.as_deref() != Some(ontology_hash) {
+        relink(tx, ontology)?;
     }
-    set_meta(&tx, "ontology_hash", &ontology_hash)?;
-    set_meta(&tx, EXTRACTION_HASH, &extraction_hash)?;
-    set_meta(&tx, TYPE_DEFAULTS, &types_hash)?;
-    set_meta(&tx, "pipeline_version", PIPELINE_VERSION)?;
+    set_meta(tx, "ontology_hash", ontology_hash)?;
+    set_meta(tx, EXTRACTION_HASH, extraction_hash)?;
+    set_meta(tx, TYPE_DEFAULTS, types_hash)?;
+    set_meta(tx, "pipeline_version", PIPELINE_VERSION)?;
     let hidden: i64 = tx.query_row("SELECT COUNT(*) FROM links WHERE dst IS NULL", [], |row| {
         row.get(0)
     })?;
     report.hidden = hidden as usize;
     let notes: i64 = tx.query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))?;
     report.notes = notes as usize;
-    tx.commit()?;
-    // Excluded files are no news in a vault with notes, and the walk is only
-    // worth its cost here. A real failure is what to fix, however many are out.
-    if whole_vault && report.notes == 0 && report.left_out.is_empty() {
-        let mut files = Vec::new();
-        visible_notes(vault, "", &mut files);
-        files.sort();
-        for path in files {
-            if let Some(why) = exclusions.why(&path, false) {
-                report.leave_out(&path, Cause::Excluded(why.to_string()));
-            }
-        }
-    }
     Ok(report)
 }
 
@@ -418,22 +633,45 @@ pub(crate) fn slash_path(path: &Path) -> String {
 
 /// Collects the notes under `folder`, which isn't excluded itself. What
 /// `exclusions` rules out is left out, and symlinks aren't followed, so a link
-/// back up the tree can't loop. A folder that can't be read is as good as
-/// absent, which is how §1 enforces ACLs.
+/// back up the tree can't loop.
 pub(crate) fn walk(
     vault: &Path,
     folder: &str,
     exclusions: &Exclusions,
     found: &mut BTreeSet<String>,
 ) {
+    walk_tracking(vault, folder, exclusions, found, &mut BTreeSet::new());
+}
+
+/// As [`walk`], also recording folders that failed to read (for errors other
+/// than `NotFound`) so an incremental index preserves previously indexed notes
+/// under temporarily unreadable subtrees (e.g. File Provider `EPERM`/`EDEADLK`).
+fn walk_tracking(
+    vault: &Path,
+    folder: &str,
+    exclusions: &Exclusions,
+    found: &mut BTreeSet<String>,
+    unreadable_dirs: &mut BTreeSet<String>,
+) {
     let entries = match fs::read_dir(vault.join(folder)) {
         Ok(entries) => entries,
         Err(error) => {
             warn!("{folder}: {error}");
+            if error.kind() != io::ErrorKind::NotFound {
+                unreadable_dirs.insert(folder.to_string());
+            }
             return;
         }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                warn!("{folder}: {error}");
+                unreadable_dirs.insert(folder.to_string());
+                continue;
+            }
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = match folder {
             "" => name.clone(),
@@ -441,7 +679,7 @@ pub(crate) fn walk(
         };
         match entry.file_type() {
             Ok(kind) if kind.is_dir() && exclusions.entry(&path, true).is_none() => {
-                walk(vault, &path, exclusions, found);
+                walk_tracking(vault, &path, exclusions, found, unreadable_dirs);
             }
             Ok(kind)
                 if kind.is_file()
@@ -450,9 +688,30 @@ pub(crate) fn walk(
             {
                 found.insert(path);
             }
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                warn!("{path}: {error}");
+                unreadable_dirs.insert(path);
+            }
             _ => {}
         }
     }
+}
+
+fn covered_by_unreadable(path: &str, unreadable_dirs: &BTreeSet<String>) -> bool {
+    unreadable_dirs.iter().any(|dir| {
+        dir.is_empty()
+            || path == dir
+            || path
+                .strip_prefix(dir.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn knows_under_map(by_path: &BTreeMap<String, Indexed>, folder: &str) -> bool {
+    let prefix = format!("{folder}/");
+    by_path
+        .keys()
+        .any(|path| path == folder || path.starts_with(&prefix))
 }
 
 /// What `.gitignore` files do to a vault's notes.
@@ -656,13 +915,131 @@ struct Indexed {
     id: String,
     content_hash: String,
     fm_hash: String,
+    mtime_ns: Option<i64>,
+    size: Option<i64>,
+    indexed_at: i64,
+}
+
+fn load_indexed(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Indexed>> {
+    let mut statement = conn
+        .prepare("SELECT path, id, content_hash, fm_hash, mtime_ns, size, indexed_at FROM files")?;
+    let rows = statement.query_map([], |row| {
+        let file = Indexed {
+            id: row.get(1)?,
+            content_hash: row.get(2)?,
+            fm_hash: row.get(3)?,
+            mtime_ns: row.get(4)?,
+            size: row.get(5)?,
+            indexed_at: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
+        };
+        Ok((row.get::<_, String>(0)?, file))
+    })?;
+    rows.collect()
+}
+
+/// Outcome of reading, stat-checking, hashing, and parsing one file outside
+/// the SQLite write transaction.
+enum PreparedFile {
+    Unchanged,
+    Gone,
+    /// Transient OS/IO read failure (e.g. `EPERM`/`EDEADLK`): keep existing rows.
+    UnreadablePreserve {
+        error: String,
+    },
+    /// Readable file that is invalid UTF-8 or fails frontmatter/note parsing.
+    InvalidDrop {
+        error: String,
+        cause: Cause,
+    },
+    Parsed {
+        note: Box<Note>,
+        src: String,
+        content_hash: String,
+        mtime: i64,
+        mtime_ns: i64,
+        size: i64,
+    },
+}
+
+fn prepare_file(
+    vault: &Path,
+    path: &str,
+    known: Option<&Indexed>,
+    force: bool,
+    defaults: &TypeDefaults,
+) -> PreparedFile {
+    let full = vault.join(path);
+    let metadata = match fs::metadata(&full) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return PreparedFile::Gone,
+        Err(error) => {
+            return PreparedFile::UnreadablePreserve {
+                error: error.to_string(),
+            };
+        }
+    };
+    let size = metadata.len() as i64;
+    let modified = metadata.modified().ok();
+    let mtime = modified.map_or(0, unix_seconds);
+    let mtime_ns = modified.map_or(0, unix_nanos);
+
+    // Classic racy-clean stat fast path: skip reading/hashing when (mtime_ns,
+    // size) match and the file's mtime is strictly older than `indexed_at`.
+    if !force
+        && let Some(known) = known
+        && mtime > 0
+        && mtime < known.indexed_at
+        && known.mtime_ns == Some(mtime_ns)
+        && known.size == Some(size)
+    {
+        return PreparedFile::Unchanged;
+    }
+
+    let bytes = match fs::read(&full) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return PreparedFile::Gone,
+        Err(error) => {
+            return PreparedFile::UnreadablePreserve {
+                error: error.to_string(),
+            };
+        }
+    };
+    let content_hash = sha256(&bytes);
+    if !force && known.is_some_and(|file| file.content_hash == content_hash) {
+        return PreparedFile::Unchanged;
+    }
+    let src = match String::from_utf8(bytes) {
+        Ok(src) => src,
+        Err(error) => {
+            return PreparedFile::InvalidDrop {
+                error: error.to_string(),
+                cause: unreadable(),
+            };
+        }
+    };
+    match parse_note_with(path, &src, defaults) {
+        Ok(note) => PreparedFile::Parsed {
+            note: Box::new(note),
+            src,
+            content_hash,
+            mtime,
+            mtime_ns,
+            size,
+        },
+        Err(error) => {
+            let cause = error.cause();
+            PreparedFile::InvalidDrop {
+                error: error.to_string(),
+                cause,
+            }
+        }
+    }
 }
 
 /// The state of a run. `by_path` and `by_id` mirror `files` as it changes.
 struct Run<'a> {
     tx: &'a Transaction<'a>,
     force: bool,
-    defaults: &'a TypeDefaults,
     ontology: &'a Ontology,
     now: i64,
     by_path: BTreeMap<String, Indexed>,
@@ -677,24 +1054,13 @@ impl<'a> Run<'a> {
     fn new(
         tx: &'a Transaction<'a>,
         force: bool,
-        defaults: &'a TypeDefaults,
         ontology: &'a Ontology,
     ) -> rusqlite::Result<Run<'a>> {
-        let mut statement = tx.prepare("SELECT path, id, content_hash, fm_hash FROM files")?;
-        let rows = statement.query_map([], |row| {
-            let file = Indexed {
-                id: row.get(1)?,
-                content_hash: row.get(2)?,
-                fm_hash: row.get(3)?,
-            };
-            Ok((row.get::<_, String>(0)?, file))
-        })?;
-        let by_path = rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        let by_path = load_indexed(tx)?;
         let by_id = by_path
             .iter()
             .map(|(path, file)| (file.id.clone(), path.clone()))
             .collect();
-        drop(statement);
         let accepted_types = if has_type_tables(tx)? {
             let mut stmt = tx.prepare("SELECT note_id, class FROM accepted_types")?;
             let rows = stmt.query_map([], |row| {
@@ -707,7 +1073,6 @@ impl<'a> Run<'a> {
         Ok(Run {
             tx,
             force,
-            defaults,
             ontology,
             now: unix_seconds(SystemTime::now()),
             by_path,
@@ -718,43 +1083,40 @@ impl<'a> Run<'a> {
         })
     }
 
-    fn knows_under(&self, folder: &str) -> bool {
-        let prefix = format!("{folder}/");
-        self.by_path
-            .keys()
-            .any(|path| path == folder || path.starts_with(&prefix))
-    }
-
-    fn index_file(&mut self, vault: &Path, path: &str) -> rusqlite::Result<()> {
-        let full = vault.join(path);
-        let bytes = match fs::read(&full) {
-            Ok(bytes) => bytes,
-            Err(error) => return self.fail(path, error, unreadable()),
-        };
-        let content_hash = sha256(&bytes);
-        let known = self.by_path.get(path);
-        if !self.force && known.is_some_and(|file| file.content_hash == content_hash) {
-            self.report.unchanged += 1;
-            return Ok(());
-        }
-        let src = match std::str::from_utf8(&bytes) {
-            Ok(src) => src,
-            Err(error) => return self.fail(path, error, unreadable()),
-        };
-        match parse_note_with(path, src, self.defaults) {
-            Ok(note) => {
-                let mtime = fs::metadata(&full).and_then(|metadata| metadata.modified());
-                let mtime = mtime.map_or(0, unix_seconds);
-                self.write_note(vault, &note, src, &content_hash, mtime)
+    fn apply_prepared(
+        &mut self,
+        vault: &Path,
+        path: &str,
+        item: PreparedFile,
+    ) -> rusqlite::Result<()> {
+        match item {
+            PreparedFile::Unchanged => {
+                self.report.unchanged += 1;
+                Ok(())
             }
-            Err(error) => {
-                let cause = error.cause();
-                self.fail(path, error, cause)
+            PreparedFile::Gone => self.forget(path),
+            PreparedFile::UnreadablePreserve { error } => {
+                warn!("{path}: {error}; preserving previously indexed rows");
+                self.report.failed += 1;
+                self.report.leave_out(
+                    path,
+                    Cause::Invalid(format!("the file can't be read: {error}")),
+                );
+                Ok(())
             }
+            PreparedFile::InvalidDrop { error, cause } => self.fail(path, error, cause),
+            PreparedFile::Parsed {
+                note,
+                src,
+                content_hash,
+                mtime,
+                mtime_ns,
+                size,
+            } => self.write_note(vault, &note, &src, &content_hash, mtime, mtime_ns, size),
         }
     }
 
-    /// A note that can't be read has no rows, as if its file weren't there.
+    /// A note that cannot be parsed has no rows, as if its file weren't there.
     fn fail(&mut self, path: &str, error: impl Display, cause: Cause) -> rusqlite::Result<()> {
         warn!("{path}: {error}");
         self.report.failed += 1;
@@ -782,6 +1144,7 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_note(
         &mut self,
         vault: &Path,
@@ -789,6 +1152,8 @@ impl<'a> Run<'a> {
         src: &str,
         content_hash: &str,
         mtime: i64,
+        mtime_ns: i64,
+        size: i64,
     ) -> rusqlite::Result<()> {
         let path = note.path.to_string_lossy().into_owned();
         if self.by_path.get(&path).is_some_and(|f| f.id != note.id) {
@@ -847,12 +1212,13 @@ impl<'a> Run<'a> {
             .resolve_class(effective_class)
             .unwrap_or(effective_class);
         self.tx.execute(
-            "INSERT INTO files (path, id, type, title, content_hash, fm_hash, mtime, scope, indexed_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO files (path, id, type, title, content_hash, fm_hash, mtime, mtime_ns, size, scope, indexed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(path) DO UPDATE SET type = excluded.type, title = excluded.title,
                  content_hash = excluded.content_hash, fm_hash = excluded.fm_hash,
-                 mtime = excluded.mtime, scope = excluded.scope, indexed_at = excluded.indexed_at",
-            params![path, note.id, stored_class, note.title, content_hash, fm_hash, mtime, scope, self.now],
+                 mtime = excluded.mtime, mtime_ns = excluded.mtime_ns, size = excluded.size,
+                 scope = excluded.scope, indexed_at = excluded.indexed_at",
+            params![path, note.id, stored_class, note.title, content_hash, fm_hash, mtime, mtime_ns, size, scope, self.now],
         )?;
         if fm_changed {
             self.sync_aliases(note)?;
@@ -872,6 +1238,9 @@ impl<'a> Run<'a> {
                 id: note.id.clone(),
                 content_hash: content_hash.to_string(),
                 fm_hash,
+                mtime_ns: Some(mtime_ns),
+                size: Some(size),
+                indexed_at: self.now,
             },
         );
         self.report.indexed += 1;
@@ -1455,4 +1824,92 @@ fn estimate_tokens(text: &str) -> i64 {
 fn unix_seconds(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+fn unix_nanos(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_nanos()).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::EXAMPLE_ONTOLOGY;
+
+    #[test]
+    fn concurrent_writer_commit_invalidates_stale_prepared_snapshot() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join(".kbx/graph.sqlite");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let note_path = dir.path().join("alpha.md");
+        fs::write(
+            &note_path,
+            "---\nid: alpha\ntype: Note\ntitle: Version 1\n---\nBody 1\n",
+        )
+        .unwrap();
+
+        let exclusions = Exclusions::new(dir.path(), &[]).unwrap();
+        let defaults = TypeDefaults::default();
+        let mut graph_a = Graph::open(&db).unwrap();
+        index_vault(
+            &mut graph_a,
+            dir.path(),
+            EXAMPLE_ONTOLOGY,
+            &exclusions,
+            &defaults,
+            &IndexOptions::default(),
+        )
+        .unwrap();
+
+        // Edit to Version 2 so indexer A prepares Version 2 outside the lock.
+        fs::write(
+            &note_path,
+            "---\nid: alpha\ntype: Note\ntitle: Version 2\n---\nBody 2\n",
+        )
+        .unwrap();
+
+        let mut attempts = 0usize;
+        index_vault_with_hook(
+            &mut graph_a,
+            dir.path(),
+            EXAMPLE_ONTOLOGY,
+            &exclusions,
+            &defaults,
+            &IndexOptions::default(),
+            |attempt| {
+                attempts += 1;
+                if attempt == 0 {
+                    // Before A acquires the write lock, a newer edit lands and
+                    // concurrent indexer B commits Version 3.
+                    fs::write(
+                        &note_path,
+                        "---\nid: alpha\ntype: Note\ntitle: Version 3\n---\nBody 3\n",
+                    )
+                    .unwrap();
+                    let mut graph_b = Graph::open(&db).unwrap();
+                    index_vault(
+                        &mut graph_b,
+                        dir.path(),
+                        EXAMPLE_ONTOLOGY,
+                        &exclusions,
+                        &defaults,
+                        &IndexOptions::default(),
+                    )
+                    .unwrap();
+                }
+            },
+        )
+        .unwrap();
+
+        assert!(
+            attempts >= 2,
+            "indexer A must detect B's commit and retry preparation instead of writing stale v2"
+        );
+        let node = graph_a.node("alpha").unwrap().unwrap();
+        assert_eq!(node.title, "Version 3");
+    }
 }

@@ -201,7 +201,8 @@ fn exporting_the_graph_before_any_index_says_so() {
     }
 }
 
-/// Every file of the vault and its contents, `.kbx` included.
+/// Every file of the vault and its contents, `.kbx` included (ignoring
+/// transient empty SQLite `-wal`/`-shm` sidecars created by read-only WAL opens).
 fn contents(dir: &Path, into: &mut Vec<(String, Vec<u8>)>) {
     let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(Result::unwrap).collect();
     entries.sort_by_key(|entry| entry.path());
@@ -209,6 +210,10 @@ fn contents(dir: &Path, into: &mut Vec<(String, Vec<u8>)>) {
         if entry.path().is_dir() {
             contents(&entry.path(), into);
         } else {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with("-wal") || name.ends_with("-shm") {
+                continue;
+            }
             let bytes = fs::read(entry.path()).unwrap();
             into.push((entry.path().display().to_string(), bytes));
         }

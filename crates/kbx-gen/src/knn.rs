@@ -105,7 +105,13 @@ impl Generator for QmdKnn {
             .iter()
             .filter(|(id, _)| scope.note.is_none_or(|wanted| wanted == *id))
             .collect();
-        notes.sort_by_key(|(id, _)| (snapshot.degree(id), *id));
+        if self.rotate {
+            // Stable ordering by note id so the rotating cursor visits every
+            // note deterministically even as edge degrees change between runs.
+            notes.sort_by_key(|(id, _)| *id);
+        } else {
+            notes.sort_by_key(|(id, _)| (snapshot.degree(id), *id));
+        }
 
         let use_cursor = self.rotate && scope.note.is_none() && notes.len() > self.max_searches;
         let start_cursor = if use_cursor {

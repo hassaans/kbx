@@ -44,7 +44,7 @@ pub use classifier::{
     ClassifierJudge, ClassifierModel, DEFAULT_L2, DEFAULT_MIN_CONFIDENCE, TrainingExample,
     TrainingMetrics, cosine_between, extract_features, load_note_vectors, train_classifier,
 };
-pub use classify::{TypeConfirmReport, confirm_type_proposals};
+pub use classify::{TypeConfirmReport, confirm_type_proposals, confirm_type_proposals_budgeted};
 pub use claude::ClaudeCli;
 pub use codex::CodexCli;
 pub use llama_server::LlamaServer;
@@ -88,9 +88,26 @@ pub trait Judge: Send + Sync {
             "structured JSON synthesis is not supported by this backend".to_string(),
         ))
     }
+    /// As [`Judge::complete_json`], also returning the actual reported cost in
+    /// USD when the backend prices calls.
+    async fn complete_json_billed(
+        &self,
+        system: &str,
+        user: &str,
+        schema: &str,
+    ) -> Result<(serde_json::Value, Option<f64>), JudgeError> {
+        self.complete_json(system, user, schema)
+            .await
+            .map(|value| (value, None))
+    }
     /// What a call on `batch` should cost, in USD, for a budget to go by until
     /// a call has been priced. A local backend costs nothing.
     fn quote(&self, _batch: &[CandidateView], _ctx: &JudgeContext) -> f64 {
+        0.0
+    }
+    /// What a [`Judge::complete_json`] call with the given `system`, `user`,
+    /// `schema`, and expected `output_tokens` should cost, in USD.
+    fn quote_json(&self, _system: &str, _user: &str, _schema: &str, _output_tokens: i64) -> f64 {
         0.0
     }
     /// What the next [`Judge::available`] should cost, in USD: nothing unless

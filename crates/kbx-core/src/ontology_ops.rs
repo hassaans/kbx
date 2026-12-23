@@ -722,16 +722,18 @@ pub fn infer_ontology(
 }
 
 fn normalize_type_bucket(raw: &str) -> String {
-    to_pascal_case(raw).to_ascii_lowercase()
+    to_pascal_case(raw).to_lowercase()
 }
 
 fn to_pascal_case(raw: &str) -> String {
     let mut out = String::new();
     let mut upper_next = true;
     for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
+        if ch.is_alphanumeric() {
             if upper_next {
-                out.push(ch.to_ascii_uppercase());
+                for up in ch.to_uppercase() {
+                    out.push(up);
+                }
                 upper_next = false;
             } else {
                 out.push(ch);
@@ -895,10 +897,11 @@ pub fn ontology_health(graph: &Graph, ontology: &Ontology) -> rusqlite::Result<O
             unknown_classes.push((class, count));
         }
     }
+    let typed_notes = known_class_notes.saturating_sub(default_note_class_count);
     let coverage_pct = if total_notes == 0 {
         100.0
     } else {
-        (known_class_notes as f64 * 100.0) / (total_notes as f64)
+        (typed_notes as f64 * 100.0) / (total_notes as f64)
     };
 
     // Top untyped hubs (`Note` or unknown class) by total edge degree.

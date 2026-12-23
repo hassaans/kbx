@@ -892,7 +892,10 @@ fn finding_json(finding: &Finding, severity: Severity) -> serde_json::Value {
 
 fn run_graph(query: GraphQuery) -> Result<ExitCode, Box<dyn Error>> {
     let project = Project::discover(&env::current_dir()?)?;
-    let graph = Graph::open(&project.graph)?;
+    if !project.graph.is_file() {
+        return Err("the vault has no index yet; run `kbx index`".into());
+    }
+    let graph = Graph::open_read_only(&project.graph)?;
     match query {
         GraphQuery::Neighbors { id } => {
             find_node(&graph, &id)?;

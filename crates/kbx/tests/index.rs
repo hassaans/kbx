@@ -320,6 +320,8 @@ fn the_database_has_the_section_4_schema_in_wal_mode() {
                 "content_hash",
                 "fm_hash",
                 "mtime",
+                "mtime_ns",
+                "size",
                 "scope",
                 "indexed_at",
             ],

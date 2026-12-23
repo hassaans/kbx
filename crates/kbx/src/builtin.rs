@@ -130,12 +130,34 @@ fn coverage(index: &SearchIndex) -> rusqlite::Result<Coverage> {
 }
 
 /// Empties an index that the graph has no notes for any more, since what it
-/// holds may be what was since excluded. Builds none.
-pub fn forget(project: &Project, graph: &Graph) -> Result<(), Box<dyn Error>> {
+/// holds may be what was since excluded. Builds none. Refuses to wipe a large
+/// vector cache when the vault root is unreadable or notes weren't explicitly
+/// excluded, preventing transient `EPERM`/mount failures from destroying hours
+/// of embeddings.
+pub fn forget(
+    project: &Project,
+    graph: &Graph,
+    excluded_dropped: bool,
+) -> Result<(), Box<dyn Error>> {
     let path = project.graph.with_file_name(SEARCH_INDEX);
-    if path.is_file() {
-        SearchIndex::open(&path)?.sync(graph, &project.vault, None, &mut |_, _| {})?;
+    if !path.is_file() {
+        return Ok(());
     }
+    if !excluded_dropped && std::fs::read_dir(&project.vault).is_err() {
+        eprintln!("warning: vault root is unreadable; keeping existing search index intact");
+        return Ok(());
+    }
+    let index = SearchIndex::open(&path)?;
+    if !excluded_dropped {
+        let (embedded, _) = index.vectors(&MODEL.id())?;
+        if embedded >= 50 {
+            eprintln!(
+                "warning: graph is empty while search index holds {embedded} embedded sections; keeping vectors intact (re-index with `kbx index --full` to confirm)"
+            );
+            return Ok(());
+        }
+    }
+    index.sync(graph, &project.vault, None, &mut |_, _| {})?;
     Ok(())
 }
 

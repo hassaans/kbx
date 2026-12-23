@@ -6,7 +6,7 @@ use kbx_core::{Rates, find_on_path};
 use serde_json::{Value, json};
 use tracing::warn;
 
-use crate::ledger::quote;
+use crate::ledger::{quote, quote_text};
 use crate::process::{
     BATCH_TIMEOUT, Finished, PROBE_TIMEOUT, RunError, STDERR_ONLY, Workspace, brief,
     means_logged_out, run,
@@ -29,6 +29,29 @@ const PROBE_OUTPUT_TOKENS: i64 = 120;
 
 const PROBE_PROMPT: &str = "reply with ok";
 const PROBE_SCHEMA: &str = r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}"#;
+
+/// Strict zero-tool session settings passed via `--settings <file>`: denies
+/// every shell, filesystem, URL, browser, and MCP action so `agy` acts strictly
+/// as a stateless structured-output LLM API with no tool permissions.
+const DENY_ALL_SETTINGS: &str = r#"{
+  "agentMode": "",
+  "toolPermission": "strict",
+  "allowNonWorkspaceAccess": false,
+  "disableSlashCommands": true,
+  "permissions": {
+    "allow": [],
+    "ask": [],
+    "deny": [
+      "command(*)",
+      "read_file(*)",
+      "write_file(*)",
+      "read_url(*)",
+      "execute_url(*)",
+      "download_url(*)",
+      "mcp(*)"
+    ]
+  }
+}"#;
 
 /// The Antigravity CLI, `agy --input-format stream-json --output-format stream-json`.
 #[derive(Debug, Clone)]
@@ -58,6 +81,8 @@ struct Turn {
     output_tokens: Option<i64>,
     /// Whether a terminal `result` event arrived.
     completed: bool,
+    /// True if any tool-call step/event was emitted in the stream.
+    tool_used: bool,
 }
 
 impl AgyCli {
@@ -72,24 +97,34 @@ impl AgyCli {
         }
     }
 
-    /// Headless streaming invocation: prompts go over stdin as NDJSON so note
-    /// excerpts never appear on argv or disk, and `--json-schema` reads the
-    /// schema from a file so it works identically on Unix and Windows.
-    fn args(&self, workspace: &Workspace) -> Vec<String> {
+    /// Headless zero-tool streaming invocation: runs in an empty temp folder
+    /// outside the vault with `--no-server`, `--disable-slash-commands`, and
+    /// strict deny-all `--settings` so no workspace hooks, skills, AGENTS.md,
+    /// shared server, or tools can be invoked. Prompts go strictly over stdin
+    /// as NDJSON.
+    fn args(&self, workspace: &Workspace) -> Result<Vec<String>, JudgeError> {
         let schema = workspace.schema_file().display().to_string();
-        [
+        let settings = workspace
+            .write_file("agy-settings.json", DENY_ALL_SETTINGS)
+            .map_err(|error| JudgeError::Failed(ID, error.to_string()))?
+            .display()
+            .to_string();
+        Ok([
+            "--no-server",
             "--input-format",
             "stream-json",
             "--output-format",
             "stream-json",
             "--disable-slash-commands",
+            "--settings",
+            &settings,
             "--json-schema",
             &schema,
             "--model",
             &self.model,
         ]
         .map(String::from)
-        .to_vec()
+        .to_vec())
     }
 
     /// Only ever rules a login out. `agy login --status` exits 0 when signed
@@ -117,7 +152,9 @@ impl AgyCli {
     }
 
     async fn probe(&self, program: &Path, workspace: &Workspace) -> Availability {
-        let args = self.args(workspace);
+        let Ok(args) = self.args(workspace) else {
+            return Availability::Unreachable;
+        };
         let cwd = workspace.cwd();
         let input = stream_input(PROBE_PROMPT);
         match run(program, args, &cwd, &input, PROBE_TIMEOUT).await {
@@ -179,7 +216,7 @@ impl Judge for AgyCli {
         let workspace = Workspace::new(&ctx.system, &ctx.schema)
             .map_err(|error| JudgeError::Failed(ID, error.to_string()))?;
         let input = stdin_for(batch, ctx);
-        let args = self.args(&workspace);
+        let args = self.args(&workspace)?;
 
         let finished = run(&program, args, &workspace.cwd(), &input, BATCH_TIMEOUT)
             .await
@@ -210,12 +247,23 @@ impl Judge for AgyCli {
         user: &str,
         schema: &str,
     ) -> Result<Value, JudgeError> {
+        self.complete_json_billed(system, user, schema)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    async fn complete_json_billed(
+        &self,
+        system: &str,
+        user: &str,
+        schema: &str,
+    ) -> Result<(Value, Option<f64>), JudgeError> {
         let program = find_on_path(PROGRAM)
             .ok_or_else(|| JudgeError::Failed(ID, format!("{PROGRAM} is not on PATH")))?;
         let workspace = Workspace::new(system, schema)
             .map_err(|error| JudgeError::Failed(ID, error.to_string()))?;
         let input = stream_input(&format!("{system}\n\n{user}"));
-        let args = self.args(&workspace);
+        let args = self.args(&workspace)?;
         let finished = run(&program, args, &workspace.cwd(), &input, BATCH_TIMEOUT)
             .await
             .map_err(|error| match error {
@@ -230,11 +278,18 @@ impl Judge for AgyCli {
             }
             error.billed(cost_usd)
         })?;
-        answer_of(turn).map_err(|error| error.billed(cost_usd))
+        let value = answer_of(turn).map_err(|error| error.billed(cost_usd))?;
+        Ok((value, cost_usd))
     }
 
     fn quote(&self, batch: &[CandidateView], ctx: &JudgeContext) -> f64 {
         self.rates.map_or(0.0, |rates| quote(&rates, batch, ctx))
+    }
+
+    fn quote_json(&self, system: &str, user: &str, schema: &str, output_tokens: i64) -> f64 {
+        self.rates.map_or(0.0, |rates| {
+            quote_text(&rates, system, user, schema, output_tokens)
+        })
     }
 
     fn probe_quote(&self) -> f64 {
@@ -285,8 +340,24 @@ fn events(stdout: &str) -> Turn {
         let event: Option<Value> = serde_json::from_str(line).ok();
         event
     }) {
-        if event.get("event").and_then(Value::as_str) != Some("result") {
-            continue;
+        match event.get("event").and_then(Value::as_str) {
+            Some("tool_call" | "tool_use" | "tool_result") => {
+                turn.tool_used = true;
+                continue;
+            }
+            Some("step_update") => {
+                if let Some(step_type) = event
+                    .get("step_update")
+                    .and_then(|s| s.get("step_type"))
+                    .and_then(Value::as_str)
+                    && is_tool_step(step_type)
+                {
+                    turn.tool_used = true;
+                }
+                continue;
+            }
+            Some("result") => {}
+            _ => continue,
         }
         let result = &event["result"];
         turn.completed = true;
@@ -316,7 +387,24 @@ fn events(stdout: &str) -> Turn {
     turn
 }
 
+fn is_tool_step(step_type: &str) -> bool {
+    let lower = step_type.to_ascii_lowercase();
+    lower.contains("tool")
+        || lower.contains("command")
+        || lower.contains("shell")
+        || lower.contains("mcp")
+        || lower.contains("file")
+        || lower.contains("browser")
+        || lower.contains("subagent")
+}
+
 fn validate_turn(finished: &Finished, turn: Turn) -> Result<Turn, JudgeError> {
+    if turn.tool_used {
+        return Err(JudgeError::Failed(
+            ID,
+            "agy attempted a tool call in zero-tool API mode".to_string(),
+        ));
+    }
     let ok_status = turn.status.as_deref() == Some("SUCCESS");
     if finished.success && ok_status && turn.failure.is_none() {
         return Ok(turn);
@@ -455,5 +543,45 @@ mod tests {
         let content = parsed["message"]["content"].as_str().unwrap();
         assert!(content.starts_with(crate::SYSTEM_PROMPT));
         assert!(content.ends_with("[]"));
+    }
+
+    #[test]
+    fn deny_all_settings_is_valid_json_and_blocks_all_tools() {
+        let parsed: Value = serde_json::from_str(DENY_ALL_SETTINGS).unwrap();
+        assert_eq!(parsed["toolPermission"], "strict");
+        assert_eq!(parsed["allowNonWorkspaceAccess"], false);
+        assert_eq!(parsed["disableSlashCommands"], true);
+        let deny: Vec<&str> = parsed["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for rule in [
+            "command(*)",
+            "read_file(*)",
+            "write_file(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "download_url(*)",
+            "mcp(*)",
+        ] {
+            assert!(deny.contains(&rule), "missing {rule} in {deny:?}");
+        }
+    }
+
+    #[test]
+    fn tool_call_event_or_tool_step_fails_closed() {
+        let with_tool_event = r#"{"event":"tool_call","tool":"run_command"}
+{"event":"result","result":{"status":"SUCCESS","structured_output":{"ok":true}}}"#;
+        let err = read_turn(&finished(true, with_tool_event)).err().unwrap();
+        assert!(matches!(err, JudgeError::Failed(ID, _)), "{err}");
+        assert!(err.to_string().contains("zero-tool API mode"), "{err}");
+
+        let with_tool_step = r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"run_command"}}
+{"event":"result","result":{"status":"SUCCESS","structured_output":{"ok":true}}}"#;
+        let err = read_turn(&finished(true, with_tool_step)).err().unwrap();
+        assert!(matches!(err, JudgeError::Failed(ID, _)), "{err}");
+        assert!(err.to_string().contains("zero-tool API mode"), "{err}");
     }
 }

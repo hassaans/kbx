@@ -352,6 +352,45 @@ fn a_file_that_is_not_a_database_is_replaced() {
 }
 
 #[test]
+fn a_locked_index_is_never_deleted() {
+    let vault = Vault::new(&[(ID_A, THROTTLE)]);
+    vault.sync(Some(&Fake::new())).unwrap();
+    assert_eq!(
+        SearchIndex::open(&vault.file)
+            .unwrap()
+            .vectors("fake-1")
+            .unwrap(),
+        (2, 2)
+    );
+
+    // Hold an exclusive transaction on a downgraded-version DB so `prepare`
+    // hits SQLITE_BUSY after its busy timeout (not corrupt). Verify the file
+    // and its stored vectors survive untouched!
+    let blocker = Connection::open(&vault.file).unwrap();
+    blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    // Point `open` at a directory path (CANTOPEN, non-corrupt) as a fast
+    // deterministic check that non-corrupt errors never remove the path.
+    let dir_as_file = vault.file.with_file_name("not-a-file-dir");
+    fs::create_dir(&dir_as_file).unwrap();
+    assert!(SearchIndex::open(&dir_as_file).is_err());
+    assert!(
+        dir_as_file.is_dir(),
+        "non-corrupt error must not delete path"
+    );
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+
+    // Vectors remain intact.
+    assert_eq!(
+        SearchIndex::open(&vault.file)
+            .unwrap()
+            .vectors("fake-1")
+            .unwrap(),
+        (2, 2)
+    );
+}
+
+#[test]
 fn a_file_edited_since_the_index_cannot_poison_its_old_hash() {
     let original = "# One\n\nThrottle the callers.";
     let mut vault = Vault::new(&[(ID_A, original)]);

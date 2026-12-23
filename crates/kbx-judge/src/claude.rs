@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
 
-use crate::ledger::quote;
+use crate::ledger::{quote, quote_text};
 use crate::process::{
     BATCH_TIMEOUT, Finished, PROBE_TIMEOUT, RunError, STDERR_ONLY, Workspace, brief,
     means_logged_out, run,
@@ -58,6 +58,9 @@ struct Response {
     structured_output: Option<Value>,
     total_cost_usd: Option<f64>,
     usage: Option<Usage>,
+    num_turns: Option<i64>,
+    #[serde(default)]
+    permission_denials: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -77,13 +80,17 @@ impl ClaudeCli {
         }
     }
 
-    /// The §6.2 invocation, with no prompt. `--bare` must never be here: it
-    /// ignores the OAuth login. `--tools ""` and `--strict-mcp-config` leave a
-    /// note's text nothing to act through. `--no-session-persistence` keeps
-    /// the batch out of the transcripts under `~/.claude`.
+    /// Pure zero-tool, zero-hook API invocation. `--bare` must never be here:
+    /// it ignores the OAuth login. `--safe-mode` disables all CLAUDE.md,
+    /// skills, hooks, plugins, and MCP configurations while keeping auth and
+    /// pool routing working; `--tools ""`, `--disable-slash-commands`,
+    /// `--strict-mcp-config`, and `--permission-prompts none` leave untrusted
+    /// note text nothing to act through. `--no-session-persistence` keeps the
+    /// batch out of transcripts under `~/.claude`.
     fn args(&self, schema: &str) -> Vec<String> {
         [
             "-p",
+            "--safe-mode",
             "--output-format",
             "json",
             "--json-schema",
@@ -94,14 +101,13 @@ impl ClaudeCli {
             "1",
             "--tools",
             "",
+            "--disable-slash-commands",
             "--strict-mcp-config",
             "--no-session-persistence",
             "--permission-mode",
             "dontAsk",
             "--permission-prompts",
             "none",
-            "--setting-sources",
-            "user",
         ]
         .map(String::from)
         .to_vec()
@@ -214,6 +220,17 @@ impl Judge for ClaudeCli {
         user: &str,
         schema: &str,
     ) -> Result<Value, JudgeError> {
+        self.complete_json_billed(system, user, schema)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    async fn complete_json_billed(
+        &self,
+        system: &str,
+        user: &str,
+        schema: &str,
+    ) -> Result<(Value, Option<f64>), JudgeError> {
         let program = program()?;
         let workspace = Workspace::new(system, schema)
             .map_err(|error| JudgeError::Failed(ID, error.to_string()))?;
@@ -238,13 +255,19 @@ impl Judge for ClaudeCli {
             }
             error.billed(reported_cost(&finished))
         })?;
-        response
-            .structured_output
-            .ok_or_else(|| JudgeError::Malformed(ID, "no structured_output".to_string()))
+        let cost_usd = response.total_cost_usd;
+        let value = response.structured_output.ok_or_else(|| {
+            JudgeError::Malformed(ID, "no structured_output".to_string()).billed(cost_usd)
+        })?;
+        Ok((value, cost_usd))
     }
 
     fn quote(&self, batch: &[CandidateView], ctx: &JudgeContext) -> f64 {
         quote(&self.rates, batch, ctx)
+    }
+
+    fn quote_json(&self, system: &str, user: &str, schema: &str, output_tokens: i64) -> f64 {
+        quote_text(&self.rates, system, user, schema, output_tokens)
     }
 
     fn probe_quote(&self) -> f64 {
@@ -276,6 +299,12 @@ fn read_response(finished: &Finished) -> Result<Response, JudgeError> {
     let failed = !finished.success || response.as_ref().is_none_or(|r| r.is_error);
     if !failed {
         let response = response.expect("checked above");
+        if !response.permission_denials.is_empty() || response.num_turns.is_some_and(|n| n > 1) {
+            return Err(JudgeError::Failed(
+                ID,
+                "claude attempted a tool call in zero-tool API mode".to_string(),
+            ));
+        }
         if response.structured_output.is_none() {
             let reason = "no structured_output".to_string();
             return Err(JudgeError::Malformed(ID, reason));
@@ -370,5 +399,18 @@ mod tests {
 
         let error = read_response(&finished(true, "Sure!", "")).err().unwrap();
         assert!(matches!(error, JudgeError::Malformed(..)), "{error}");
+    }
+
+    #[test]
+    fn tool_attempt_or_multi_turn_fails_closed() {
+        let denied = r#"{"is_error":false,"structured_output":{"ok":true},"permission_denials":[{"tool_name":"Bash"}]}"#;
+        let error = read_response(&finished(true, denied, "")).err().unwrap();
+        assert!(matches!(error, JudgeError::Failed(ID, _)), "{error}");
+        assert!(error.to_string().contains("zero-tool API mode"), "{error}");
+
+        let multi = r#"{"is_error":false,"structured_output":{"ok":true},"num_turns":2}"#;
+        let error = read_response(&finished(true, multi, "")).err().unwrap();
+        assert!(matches!(error, JudgeError::Failed(ID, _)), "{error}");
+        assert!(error.to_string().contains("zero-tool API mode"), "{error}");
     }
 }
