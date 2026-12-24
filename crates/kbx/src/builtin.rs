@@ -177,6 +177,49 @@ pub fn load_model_if_present() -> Result<Option<Box<dyn Embedder>>, EmbedError> 
     Ok(Some(Box::new(BertEmbedder::load(&MODEL, &dir)?)))
 }
 
+/// Fetches (if needed) and loads the local embedding model quietly, without
+/// stderr banners (intended for `kbx serve` and machine-readable commands).
+pub fn load_model_quiet() -> Result<Box<dyn Embedder>, EmbedError> {
+    let dir = MODEL.fetch()?;
+    Ok(Box::new(BertEmbedder::load(&MODEL, &dir)?))
+}
+
+/// Returns `(embedded, total)` section vector counts for `project`'s built-in
+/// search index without loading the embedding model.
+pub fn vector_counts(project: &Project) -> Result<(usize, usize), Box<dyn Error>> {
+    let path = project.search_index();
+    let Some(index) = SearchIndex::open_read_only(&path) else {
+        return Ok((0, 0));
+    };
+    Ok(index.vectors(&MODEL.id())?)
+}
+
+/// Embeds up to `max_seconds` of unembedded sections for `project`, committing
+/// each 64-section batch atomically so incremental background runs resume cleanly.
+pub fn embed_slice(
+    project: &Project,
+    graph: &Graph,
+    embedder: &dyn Embedder,
+    max_seconds: f64,
+) -> Result<kbx_gen::Synced, Box<dyn Error>> {
+    project.ensure_state_dir()?;
+    let path = project.search_index();
+    let index = SearchIndex::open(&path)?;
+    let clamped = if max_seconds.is_finite() && max_seconds > 0.0 {
+        max_seconds.min(300.0)
+    } else {
+        5.0
+    };
+    let deadline = Instant::now() + Duration::from_secs_f64(clamped);
+    Ok(index.sync_with_deadline(
+        graph,
+        &project.vault,
+        Some(embedder),
+        Some(deadline),
+        &mut |_, _| {},
+    )?)
+}
+
 fn load_model() -> Result<Box<dyn Embedder>, EmbedError> {
     if !MODEL.is_present() {
         eprintln!(

@@ -117,9 +117,16 @@ fn unreadable_directory_and_file_preserve_existing_graph_rows() {
     assert_eq!(first.notes, 3);
 
     // Restrict permissions on `locked_dir` and `other/c.md`. Skip if running
-    // as root where chmod 0o000 is still readable.
+    // as root where chmod 0o000 is still readable. Change `other/c.md`'s size
+    // before `chmod 0o000` so the `(mtime_ns, size)` fast path never skips
+    // attempting `fs::read()` if a 1-second boundary crossed during `first`.
     let locked_dir = dir.path().join("locked_dir");
     let locked_file = dir.path().join("other/c.md");
+    write(
+        dir.path(),
+        "other/c.md",
+        "---\nid: lock-c\ntype: Note\ntitle: Lock C\n---\nC updated before lock.\n",
+    );
     fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
     fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000)).unwrap();
     let unreadable_works = fs::read_dir(&locked_dir).is_err() && fs::read(&locked_file).is_err();

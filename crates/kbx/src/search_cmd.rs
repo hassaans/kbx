@@ -17,8 +17,7 @@ pub struct Options {
     pub path: Option<String>,
     pub class: Option<String>,
     pub scope: Option<String>,
-    pub keyword_only: bool,
-    pub hybrid: bool,
+    pub mode: SearchMode,
 }
 
 #[derive(Debug, Serialize)]
@@ -74,49 +73,52 @@ pub fn execute(project: &Project, options: &Options) -> Result<SearchResponse, B
         }
     };
 
-    let want_hybrid = options.hybrid && !options.keyword_only;
-    let embedder = if want_hybrid {
-        match builtin::load_model_if_present() {
-            Ok(Some(model)) => Some(model),
-            Ok(None) => {
-                eprintln!(
-                    "note: embedding model not cached locally; searching in keyword mode (run `kbx suggest --embed wait` to download/embed)"
-                );
-                None
-            }
-            Err(error) => {
-                eprintln!(
-                    "warning: could not load embedding model ({error}); falling back to keyword mode"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let searcher = index.searcher(&graph, embedder)?;
+    let searcher = index.searcher(&graph, None)?;
     let stats: SearchStats = searcher.stats();
-    let mode = if want_hybrid && searcher.has_vectors() {
-        SearchMode::Hybrid
-    } else {
-        if want_hybrid && !searcher.has_vectors() {
-            eprintln!(
-                "note: search index has no vectors yet; searching in keyword mode (run `kbx suggest --embed wait` to embed)"
-            );
-        }
-        SearchMode::Keyword
-    };
-
-    let search_opts = SearchOptions {
+    let base_opts = SearchOptions {
         limit: options.limit.max(1),
         path_prefix: options.path.clone(),
         class: resolved_class,
         scope: options.scope.clone(),
-        mode,
+        mode: options.mode,
     };
 
-    let (hits, effective_mode) = searcher.search_rich(&options.query, &search_opts)?;
+    let embedder = match options.mode {
+        SearchMode::Keyword => None,
+        SearchMode::Auto => {
+            if searcher.needs_embedder(&options.query, &base_opts)? {
+                builtin::load_model_if_present().ok().flatten()
+            } else {
+                None
+            }
+        }
+        SearchMode::Hybrid => {
+            if !searcher.has_vectors() {
+                eprintln!(
+                    "note: search index has no vectors yet; searching in keyword mode (run `kbx embed --download` or `kbx suggest --embed wait` to embed)"
+                );
+                None
+            } else {
+                match builtin::load_model_if_present() {
+                    Ok(Some(model)) => Some(model),
+                    Ok(None) => {
+                        eprintln!(
+                            "note: embedding model not cached locally; searching in keyword mode (run `kbx embed --download` or `kbx suggest --embed wait` to download/embed)"
+                        );
+                        None
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "warning: could not load embedding model ({error}); falling back to keyword mode"
+                        );
+                        None
+                    }
+                }
+            }
+        }
+    };
+    let (hits, effective_mode) =
+        searcher.search_rich_with_embedder(&options.query, &base_opts, embedder.as_deref())?;
     Ok(SearchResponse {
         query: options.query.clone(),
         mode: effective_mode,

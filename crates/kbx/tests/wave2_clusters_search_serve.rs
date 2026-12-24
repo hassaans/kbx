@@ -856,3 +856,194 @@ fn punctuation_variant_cluster_names_get_collision_free_state_dirs() {
         "org_a leaked org.a notes: {under_hits}"
     );
 }
+
+#[test]
+fn serve_embed_rpc_and_auto_mode_switch_cleanly_between_keyword_and_hybrid() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let vault = root.join("org");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(
+        vault.join("fp.md"),
+        "---\nid: FP-1\ntype: Note\ntitle: macOS File Provider\n---\nThe FileProviderExt extension coordinates file sync and materialization.\n",
+    )
+    .unwrap();
+    fs::write(
+        vault.join("auth.md"),
+        "---\nid: AUTH-1\ntype: Note\ntitle: Credential Rotation\n---\nBearer session credentials expire every hour and refresh via token rotation.\n",
+    )
+    .unwrap();
+
+    // 1. Without a cached model, `embed` with download=false reports model_present=false
+    //    cleanly and `auto` search stays in keyword mode with zero downloads.
+    let empty_cache = TempDir::new().unwrap();
+    let empty_str = empty_cache.path().to_str().unwrap();
+    let mut no_model_child = Command::new(env!("CARGO_BIN_EXE_kbx"))
+        .current_dir(root)
+        .env("HOME", empty_str)
+        .env("XDG_CACHE_HOME", empty_str)
+        .env("KBX_MODEL_DIR", empty_cache.path().join("missing-model"))
+        .env("KBX_MODEL_URL", CLOSED_PORT)
+        .args(["serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = no_model_child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(no_model_child.stdout.take().unwrap());
+        let mut send = |req: Value| -> Value {
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+
+        let reg = send(json!({
+            "id": 1,
+            "method": "register",
+            "params": { "name": "org", "root": vault, "state_dir": state_dir }
+        }));
+        assert_eq!(reg["ok"], true, "{reg}");
+        let idx = send(json!({ "id": 2, "method": "index", "params": { "cluster": "org" } }));
+        assert_eq!(idx["ok"], true, "{idx}");
+
+        let emb = send(json!({
+            "id": 3,
+            "method": "embed",
+            "params": { "cluster": "org", "max_seconds": 2.0, "download": false }
+        }));
+        assert_eq!(emb["ok"], true, "{emb}");
+        assert_eq!(emb["result"]["model_present"], false, "{emb}");
+        assert_eq!(emb["result"]["embedded"], 0, "{emb}");
+        assert!(emb["result"]["unembedded"].as_u64().unwrap() > 0, "{emb}");
+
+        let auto_kw = send(json!({
+            "id": 4,
+            "method": "search",
+            "params": { "cluster": "org", "query": "token rotation", "mode": "auto" }
+        }));
+        assert_eq!(auto_kw["ok"], true, "{auto_kw}");
+        assert_eq!(auto_kw["result"]["mode"], "keyword", "{auto_kw}");
+
+        let _ = send(json!({ "id": 5, "method": "shutdown" }));
+    }
+    assert!(no_model_child.wait().unwrap().success());
+
+    // 2. With a cached local embedding model, `embed` embeds incrementally,
+    //    re-warms the cluster, and `auto` keeps exact identifiers in keyword
+    //    mode while promoting conceptual queries to hybrid mode.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kbx"))
+        .current_dir(root)
+        .env("HOME", empty_str)
+        .env("XDG_CACHE_HOME", empty_str)
+        .env("KBX_MODEL_DIR", TINY_MODEL)
+        .env("KBX_MODEL_URL", CLOSED_PORT)
+        .args(["serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut send = |req: Value| -> Value {
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+
+        let reg = send(json!({
+            "id": 1,
+            "method": "register",
+            "params": { "name": "org", "root": vault, "state_dir": state_dir }
+        }));
+        assert_eq!(reg["ok"], true, "{reg}");
+
+        let emb = send(json!({
+            "id": 2,
+            "method": "embed",
+            "params": { "cluster": "org", "max_seconds": 10.0, "download": false }
+        }));
+        assert_eq!(emb["ok"], true, "{emb}");
+        assert_eq!(emb["result"]["model_present"], true, "{emb}");
+        assert!(emb["result"]["embedded"].as_u64().unwrap() > 0, "{emb}");
+        assert_eq!(emb["result"]["unembedded"], 0, "{emb}");
+
+        // Exact CamelCase identifier stays in fast keyword mode with zero reload.
+        let exact = send(json!({
+            "id": 3,
+            "method": "search",
+            "params": { "cluster": "org", "query": "FileProviderExt", "mode": "auto" }
+        }));
+        assert_eq!(exact["ok"], true, "{exact}");
+        assert_eq!(exact["result"]["mode"], "keyword", "{exact}");
+        assert_eq!(exact["result"]["reloaded"], false, "{exact}");
+        assert_eq!(exact["result"]["hits"][0]["path"], "fp.md", "{exact}");
+
+        // Conceptual query automatically upgrades to hybrid mode with zero reload.
+        let conceptual = send(json!({
+            "id": 4,
+            "method": "search",
+            "params": { "cluster": "org", "query": "how do bearer credentials refresh", "mode": "auto" }
+        }));
+        assert_eq!(conceptual["ok"], true, "{conceptual}");
+        assert_eq!(conceptual["result"]["mode"], "hybrid", "{conceptual}");
+        assert_eq!(conceptual["result"]["reloaded"], false, "{conceptual}");
+        assert_eq!(
+            conceptual["result"]["hits"][0]["path"], "auth.md",
+            "{conceptual}"
+        );
+
+        // Explicit keyword mode still stays keyword even when vectors exist.
+        let forced_kw = send(json!({
+            "id": 5,
+            "method": "search",
+            "params": { "cluster": "org", "query": "how do bearer credentials refresh", "mode": "keyword" }
+        }));
+        assert_eq!(forced_kw["ok"], true, "{forced_kw}");
+        assert_eq!(forced_kw["result"]["mode"], "keyword", "{forced_kw}");
+
+        // Calling embed again is a zero-work no-op.
+        let emb2 = send(json!({
+            "id": 6,
+            "method": "embed",
+            "params": { "cluster": "org", "max_seconds": 5.0, "download": false }
+        }));
+        assert_eq!(emb2["ok"], true, "{emb2}");
+        assert_eq!(emb2["result"]["embedded"], 0, "{emb2}");
+        assert_eq!(emb2["result"]["unembedded"], 0, "{emb2}");
+
+        let _ = send(json!({ "id": 7, "method": "shutdown" }));
+    }
+    assert!(child.wait().unwrap().success());
+
+    // Standalone `kbx embed --json` also reports complete vectors cleanly.
+    let cli_embed = run_kbx(
+        &vault,
+        &[
+            "--root",
+            vault.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "embed",
+            "--json",
+        ],
+        &[
+            ("HOME", empty_str),
+            ("XDG_CACHE_HOME", empty_str),
+            ("KBX_MODEL_DIR", TINY_MODEL),
+            ("KBX_MODEL_URL", CLOSED_PORT),
+        ],
+    );
+    assert!(cli_embed.status.success(), "{}", stderr(&cli_embed));
+    let cli_json: Value = serde_json::from_str(&stdout(&cli_embed)).unwrap();
+    assert_eq!(cli_json["unembedded"], 0, "{cli_json}");
+    assert_eq!(cli_json["model_present"], true, "{cli_json}");
+}

@@ -73,6 +73,20 @@ struct IndexParams {
 }
 
 #[derive(Deserialize)]
+struct EmbedParams {
+    #[serde(default)]
+    cluster: Option<String>,
+    #[serde(default = "default_embed_seconds")]
+    max_seconds: f64,
+    #[serde(default)]
+    download: bool,
+}
+
+fn default_embed_seconds() -> f64 {
+    5.0
+}
+
+#[derive(Deserialize)]
 struct GraphNeighborsParams {
     #[serde(default)]
     cluster: Option<String>,
@@ -183,7 +197,6 @@ struct Server {
     clusters: HashMap<String, WarmCluster>,
     default_cluster: Option<String>,
     embedder: Option<Box<dyn Embedder>>,
-    embedder_checked: bool,
 }
 
 impl Server {
@@ -192,7 +205,6 @@ impl Server {
             clusters: HashMap::new(),
             default_cluster: None,
             embedder: None,
-            embedder_checked: false,
         };
 
         let cwd = env::current_dir()?;
@@ -261,14 +273,21 @@ impl Server {
         Ok((name, entry))
     }
 
-    fn ensure_embedder(&mut self) -> Option<&dyn Embedder> {
-        if !self.embedder_checked {
-            self.embedder_checked = true;
-            if let Ok(Some(model)) = builtin::load_model_if_present() {
+    fn ensure_embedder(&mut self, allow_download: bool) -> Result<Option<&dyn Embedder>, String> {
+        if self.embedder.is_none() {
+            if kbx_gen::MODEL.is_present() {
+                if let Some(model) = builtin::load_model_if_present()
+                    .map_err(|e| format!("load embedding model: {e}"))?
+                {
+                    self.embedder = Some(model);
+                }
+            } else if allow_download {
+                let model = builtin::load_model_quiet()
+                    .map_err(|e| format!("download/load embedding model: {e}"))?;
                 self.embedder = Some(model);
             }
         }
-        self.embedder.as_deref()
+        Ok(self.embedder.as_deref())
     }
 
     fn handle(&mut self, req: Request) -> (Value, bool) {
@@ -303,6 +322,7 @@ impl Server {
             "register" => self.handle_register(req.params),
             "unregister" => self.handle_unregister(req.params),
             "index" => self.handle_index(req.params),
+            "embed" => self.handle_embed(req.params),
             "search" => self.handle_search(req.params),
             "graph.neighbors" => self.handle_graph_neighbors(req.params),
             "graph.path" => self.handle_graph_path(req.params),
@@ -424,36 +444,112 @@ impl Server {
         }))
     }
 
+    fn handle_embed(&mut self, params: Value) -> Result<Value, String> {
+        let p: EmbedParams =
+            serde_json::from_value(params).map_err(|e| format!("invalid params: {e}"))?;
+        let cluster_name = {
+            let (name, warm) = self.resolve_cluster_mut(p.cluster.as_deref())?;
+            if !warm.project.graph.is_file() {
+                return Err("the cluster has no index yet; run `index` first".to_string());
+            }
+            name
+        };
+        let project = self.clusters[&cluster_name].project.clone();
+        let graph =
+            Graph::open_read_only(&project.graph).map_err(|e| format!("open graph: {e}"))?;
+        // Keep the keyword index aligned with `graph` before measuring
+        // unembedded sections so recently indexed notes aren't missed.
+        builtin::sync_keywords(&project, &graph).map_err(|e| format!("sync keywords: {e}"))?;
+        let (embedded_before, total_sections) =
+            builtin::vector_counts(&project).map_err(|e| format!("vector counts: {e}"))?;
+        let unembedded_before = total_sections.saturating_sub(embedded_before);
+        if unembedded_before == 0 {
+            if p.download && !kbx_gen::MODEL.is_present() {
+                let _ = self.ensure_embedder(true)?;
+            }
+            return Ok(json!({
+                "cluster": cluster_name,
+                "embedded": 0,
+                "unembedded": 0,
+                "embedded_sections": embedded_before,
+                "total_sections": total_sections,
+                "model_present": kbx_gen::MODEL.is_present(),
+            }));
+        }
+
+        let Some(model) = self.ensure_embedder(p.download)? else {
+            return Ok(json!({
+                "cluster": cluster_name,
+                "embedded": 0,
+                "unembedded": unembedded_before,
+                "embedded_sections": embedded_before,
+                "total_sections": total_sections,
+                "model_present": false,
+            }));
+        };
+
+        let max_seconds = if p.max_seconds.is_finite() && p.max_seconds > 0.0 {
+            p.max_seconds.clamp(0.5, 300.0)
+        } else {
+            5.0
+        };
+        let synced = builtin::embed_slice(&project, &graph, model, max_seconds)
+            .map_err(|e| format!("embed: {e}"))?;
+        drop(graph);
+
+        let (embedded_after, total_after) =
+            builtin::vector_counts(&project).map_err(|e| format!("vector counts: {e}"))?;
+        if (synced.embedded > 0 || synced.added > 0 || synced.removed > 0)
+            && let Some(warm) = self.clusters.get_mut(&cluster_name)
+        {
+            warm.invalidate();
+            let _ = warm.ensure_warm();
+        }
+        Ok(json!({
+            "cluster": cluster_name,
+            "embedded": synced.embedded,
+            "unembedded": synced.unembedded,
+            "embedded_sections": embedded_after,
+            "total_sections": total_after,
+            "model_present": true,
+        }))
+    }
+
     fn handle_search(&mut self, params: Value) -> Result<Value, String> {
         let p: SearchParams =
             serde_json::from_value(params).map_err(|e| format!("invalid params: {e}"))?;
-        if p.mode == SearchMode::Hybrid {
-            let _ = self.ensure_embedder();
-        }
-        let cluster_name = {
+        let (cluster_name, reloaded, opts, needs_embedder) = {
             let (name, warm) = self.resolve_cluster_mut(p.cluster.as_deref())?;
-            let _ = warm;
-            name
+            let reloaded = warm.ensure_warm()?;
+            let resolved_class = p.class.as_deref().map(|raw| {
+                warm.ontology
+                    .as_ref()
+                    .and_then(|ont| ont.resolve_class(raw))
+                    .unwrap_or(raw)
+                    .to_string()
+            });
+            let opts = SearchOptions {
+                limit: p.limit.max(1),
+                path_prefix: p.path,
+                class: resolved_class,
+                scope: p.scope,
+                mode: p.mode,
+            };
+            let needs_embedder = warm
+                .searcher
+                .as_ref()
+                .unwrap()
+                .needs_embedder(&p.query, &opts)
+                .map_err(|e| format!("search: {e}"))?;
+            (name, reloaded, opts, needs_embedder)
         };
+        if needs_embedder {
+            let _ = self.ensure_embedder(false);
+        }
         let embedder_ptr = self.embedder.as_deref();
         let warm = self.clusters.get_mut(&cluster_name).unwrap();
-        let reloaded = warm.ensure_warm()?;
-        let resolved_class = p.class.as_deref().map(|raw| {
-            warm.ontology
-                .as_ref()
-                .and_then(|ont| ont.resolve_class(raw))
-                .unwrap_or(raw)
-                .to_string()
-        });
         let searcher = warm.searcher.as_ref().unwrap();
         let stats = searcher.stats();
-        let opts = SearchOptions {
-            limit: p.limit.max(1),
-            path_prefix: p.path,
-            class: resolved_class,
-            scope: p.scope,
-            mode: p.mode,
-        };
         let (hits, effective_mode) = searcher
             .search_rich_with_embedder(&p.query, &opts, embedder_ptr)
             .map_err(|e| format!("search: {e}"))?;
