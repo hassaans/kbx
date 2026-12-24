@@ -58,8 +58,12 @@ struct SearchParams {
     class: Option<String>,
     #[serde(default)]
     scope: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_search_mode")]
     mode: SearchMode,
+}
+
+fn default_search_mode() -> SearchMode {
+    SearchMode::Auto
 }
 
 #[derive(Deserialize)]

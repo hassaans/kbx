@@ -987,9 +987,23 @@ fn serve_embed_rpc_and_auto_mode_switch_cleanly_between_keyword_and_hybrid() {
         assert_eq!(exact["result"]["reloaded"], false, "{exact}");
         assert_eq!(exact["result"]["hits"][0]["path"], "fp.md", "{exact}");
 
-        // Conceptual query automatically upgrades to hybrid mode with zero reload.
-        let conceptual = send(json!({
+        // Conceptual query with omitted `mode` defaults to `auto` and upgrades to hybrid.
+        let omitted_mode = send(json!({
             "id": 4,
+            "method": "search",
+            "params": { "cluster": "org", "query": "how do bearer credentials refresh" }
+        }));
+        assert_eq!(omitted_mode["ok"], true, "{omitted_mode}");
+        assert_eq!(omitted_mode["result"]["mode"], "hybrid", "{omitted_mode}");
+        assert_eq!(omitted_mode["result"]["reloaded"], false, "{omitted_mode}");
+        assert_eq!(
+            omitted_mode["result"]["hits"][0]["path"], "auth.md",
+            "{omitted_mode}"
+        );
+
+        // Conceptual query with explicit `mode: "auto"` also upgrades to hybrid with zero reload.
+        let conceptual = send(json!({
+            "id": 5,
             "method": "search",
             "params": { "cluster": "org", "query": "how do bearer credentials refresh", "mode": "auto" }
         }));
@@ -1003,7 +1017,7 @@ fn serve_embed_rpc_and_auto_mode_switch_cleanly_between_keyword_and_hybrid() {
 
         // Explicit keyword mode still stays keyword even when vectors exist.
         let forced_kw = send(json!({
-            "id": 5,
+            "id": 6,
             "method": "search",
             "params": { "cluster": "org", "query": "how do bearer credentials refresh", "mode": "keyword" }
         }));
@@ -1012,7 +1026,7 @@ fn serve_embed_rpc_and_auto_mode_switch_cleanly_between_keyword_and_hybrid() {
 
         // Calling embed again is a zero-work no-op.
         let emb2 = send(json!({
-            "id": 6,
+            "id": 7,
             "method": "embed",
             "params": { "cluster": "org", "max_seconds": 5.0, "download": false }
         }));
@@ -1020,7 +1034,7 @@ fn serve_embed_rpc_and_auto_mode_switch_cleanly_between_keyword_and_hybrid() {
         assert_eq!(emb2["result"]["embedded"], 0, "{emb2}");
         assert_eq!(emb2["result"]["unembedded"], 0, "{emb2}");
 
-        let _ = send(json!({ "id": 7, "method": "shutdown" }));
+        let _ = send(json!({ "id": 8, "method": "shutdown" }));
     }
     assert!(child.wait().unwrap().success());
 
