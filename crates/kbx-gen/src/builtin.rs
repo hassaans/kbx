@@ -75,8 +75,14 @@ pub enum SearchMode {
     /// Keyword BM25 + phrase/AND + title/path/heading boost (zero model load).
     #[default]
     Keyword,
-    /// Combines keyword signals with semantic vector similarity when vectors
-    /// and a local embedder are available (falls back to keyword otherwise).
+    /// Adaptive keyword-first + semantic hybrid: stays in fast keyword mode
+    /// when vectors/model are absent or an exact/identifier query already has
+    /// lexical hits, and blends local embeddings automatically on conceptual
+    /// and multi-word queries once vectors exist (never triggers a download).
+    Auto,
+    /// Combines keyword signals with semantic vector similarity whenever
+    /// vectors and a local embedder are available (falls back to keyword
+    /// otherwise), pinning exact lexical/title matches.
     Hybrid,
 }
 
@@ -668,9 +674,90 @@ impl BuiltinSearch {
             .query_row("PRAGMA data_version", [], |row| row.get(0))
     }
 
+    /// Whether `query` looks like an exact phrase or code/symbol identifier
+    /// (quoted phrase, `snake_case`, `CamelCase`, or short dotted/slashed/flag
+    /// token), used by [`SearchMode::Auto`] and exact-match pinning.
+    pub fn is_exact_query(query: &str) -> bool {
+        parse_user_query(query).is_exact_or_identifier()
+    }
+
+    fn is_note_eligible(&self, note_id: &str, options: &SearchOptions) -> bool {
+        let Some(meta) = self.note_meta.get(note_id) else {
+            return false;
+        };
+        if let Some(prefix) = &options.path_prefix {
+            let norm = prefix.trim().trim_start_matches("./").trim_end_matches('/');
+            if !norm.is_empty()
+                && !meta
+                    .path
+                    .strip_prefix(norm)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                && !meta.path.starts_with(norm)
+            {
+                return false;
+            }
+        }
+        if let Some(class) = &options.class
+            && !meta.class.eq_ignore_ascii_case(class.trim())
+        {
+            return false;
+        }
+        if let Some(scope) = &options.scope {
+            let wanted = scope.trim().trim_matches('/');
+            let matches_scope = meta
+                .scope
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(wanted))
+                || meta
+                    .path
+                    .strip_prefix(wanted)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if !matches_scope {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether executing `query` with `options` will actually invoke an
+    /// embedder. Callers can use this to avoid loading the local model from
+    /// disk when [`SearchMode::Auto`] resolves to fast keyword-only search.
+    pub fn needs_embedder(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Result<bool, SearchError> {
+        match options.mode {
+            SearchMode::Keyword => Ok(false),
+            SearchMode::Hybrid => Ok(self.has_vectors()),
+            SearchMode::Auto => {
+                if !self.has_vectors() {
+                    return Ok(false);
+                }
+                let parsed = parse_user_query(query);
+                if parsed.tokens.is_empty() && parsed.phrases.is_empty() {
+                    return Ok(false);
+                }
+                if parsed.natural_language && !parsed.is_exact_or_identifier() {
+                    return Ok(true);
+                }
+                let Some(fts_and) = parsed.fts_and_query() else {
+                    return Ok(true);
+                };
+                let ids = self
+                    .fts_match(&fts_and, None)
+                    .map_err(|e| SearchError::Failed(format!("the search index: {e}")))?;
+                let has_fts_and = !self
+                    .by_note_filtered(&ids, &|id| self.is_note_eligible(id, options))
+                    .is_empty();
+                Ok(!has_fts_and)
+            }
+        }
+    }
+
     /// Rich user/agent search with quoted phrases, all-term AND boost,
     /// title/path/heading/alias boost, optional filters, contextual snippets,
-    /// and optional hybrid vector fusion.
+    /// and adaptive or explicit hybrid vector fusion.
     pub fn search_rich(
         &self,
         query: &str,
@@ -694,55 +781,23 @@ impl BuiltinSearch {
             return Ok((Vec::new(), SearchMode::Keyword));
         }
 
-        let eligible = |note_id: &str| -> bool {
-            let Some(meta) = self.note_meta.get(note_id) else {
-                return false;
-            };
-            if let Some(prefix) = &options.path_prefix {
-                let norm = prefix.trim().trim_start_matches("./").trim_end_matches('/');
-                if !norm.is_empty()
-                    && !meta
-                        .path
-                        .strip_prefix(norm)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                    && !meta.path.starts_with(norm)
-                {
-                    return false;
-                }
-            }
-            if let Some(class) = &options.class
-                && !meta.class.eq_ignore_ascii_case(class.trim())
-            {
-                return false;
-            }
-            if let Some(scope) = &options.scope {
-                let wanted = scope.trim().trim_matches('/');
-                let matches_scope = meta
-                    .scope
-                    .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(wanted))
-                    || meta
-                        .path
-                        .strip_prefix(wanted)
-                        .is_some_and(|rest| rest.starts_with('/'));
-                if !matches_scope {
-                    return false;
-                }
-            }
-            true
-        };
+        let eligible = |note_id: &str| self.is_note_eligible(note_id, options);
 
+        let exact_query = parsed.is_exact_or_identifier();
         let mut weighted_rankings: Vec<(f64, Vec<(&str, &str)>)> = Vec::new();
 
         // 1. Strict all-terms / phrase BM25 ranking (strongest precision signal).
-        if let Some(fts_and) = parsed.fts_and_query() {
+        let fts_and_ranked = if let Some(fts_and) = parsed.fts_and_query() {
             let ids = self
                 .fts_match(&fts_and, None)
                 .map_err(|e| failed(e.to_string()))?;
-            let ranked = self.by_note_filtered(&ids, &eligible);
-            if !ranked.is_empty() {
-                weighted_rankings.push((2.0, ranked));
-            }
+            self.by_note_filtered(&ids, &eligible)
+        } else {
+            Vec::new()
+        };
+        let has_fts_and = !fts_and_ranked.is_empty();
+        if has_fts_and {
+            weighted_rankings.push((2.0, fts_and_ranked));
         }
 
         // 2. Broad OR BM25 ranking (recall for multi-word natural-language
@@ -760,24 +815,40 @@ impl BuiltinSearch {
 
         // 3. Title, path, alias, and heading lexical boost ranking.
         let metadata_ranked = self.rank_metadata(&parsed, &eligible);
-        if !metadata_ranked.is_empty() {
+        let has_metadata = !metadata_ranked.is_empty();
+        if has_metadata {
             weighted_rankings.push((2.2, metadata_ranked));
         }
 
-        // 4. Optional semantic vector similarity (only in Hybrid mode when
-        //    both vectors and an embedder are available).
+        // 4. Adaptive / explicit semantic vector similarity when both vectors
+        //    and a local embedder are available.
+        //    - In `Auto` mode, stay in fast keyword mode (~5 ms) for exact,
+        //      identifier, and short technical queries where strict all-term
+        //      `fts_and` already matched. Automatically promote to hybrid when
+        //      `fts_and` found nothing OR the query is a natural-language
+        //      conceptual question (not an exact/identifier lookup).
+        //    - When vectors run, scale weight inversely with lexical precision:
+        //      light (0.35) when `fts_and` already matched (protecting Top-1
+        //      precision), and strong (1.35) when `fts_and` is empty.
         let mut effective_mode = SearchMode::Keyword;
-        if options.mode == SearchMode::Hybrid
-            && self.has_vectors()
-            && let Some(model) = embedder
-        {
+        let run_vectors = match options.mode {
+            SearchMode::Keyword => false,
+            SearchMode::Auto => {
+                self.has_vectors()
+                    && embedder.is_some()
+                    && (!has_fts_and || (parsed.natural_language && !exact_query))
+            }
+            SearchMode::Hybrid => self.has_vectors() && embedder.is_some(),
+        };
+        if run_vectors && let Some(model) = embedder {
             let vector = model
                 .embed_query(query)
                 .map_err(|e| failed(e.to_string()))?;
             let ids = self.nearest(&vector, None);
             let ranked = self.by_note_filtered(&ids, &eligible);
             if !ranked.is_empty() {
-                weighted_rankings.push((1.2, ranked));
+                let vector_weight = if has_fts_and { 0.35 } else { 1.35 };
+                weighted_rankings.push((vector_weight, ranked));
             }
             effective_mode = SearchMode::Hybrid;
         }
@@ -1075,9 +1146,19 @@ fn section_work(bytes: usize) -> f64 {
 struct ParsedQuery {
     phrases: Vec<String>,
     tokens: Vec<String>,
+    /// True when the raw query contains explicit `"..."` quotes, a `snake_case`
+    /// or `CamelCase` code identifier, or a short symbol/path/flag token.
+    exact_or_identifier: bool,
+    /// True when the query reads like a natural-language question or sentence
+    /// (question lead-in, English function words, or >= 6 words).
+    natural_language: bool,
 }
 
 impl ParsedQuery {
+    fn is_exact_or_identifier(&self) -> bool {
+        self.exact_or_identifier
+    }
+
     fn fts_and_query(&self) -> Option<String> {
         let mut clauses: Vec<String> = self
             .phrases
@@ -1118,6 +1199,7 @@ fn parse_user_query(raw: &str) -> ParsedQuery {
     let mut phrases = Vec::new();
     let mut rest = String::with_capacity(raw.len());
     let mut in_quotes = false;
+    let mut has_quoted_phrase = false;
     let mut current = String::new();
     for ch in raw.chars() {
         if ch == '"' {
@@ -1130,6 +1212,7 @@ fn parse_user_query(raw: &str) -> ParsedQuery {
                     .join(" ");
                 if !cleaned.is_empty() {
                     phrases.push(cleaned);
+                    has_quoted_phrase = true;
                 }
                 current.clear();
                 in_quotes = false;
@@ -1147,9 +1230,14 @@ fn parse_user_query(raw: &str) -> ParsedQuery {
         rest.push_str(&current);
     }
 
+    let raw_chunks: Vec<&str> = rest.split_whitespace().collect();
+    let mut has_identifier = false;
     let mut all_words: Vec<String> = Vec::new();
-    for chunk in rest.split_whitespace() {
+    for chunk in &raw_chunks {
         let trimmed = chunk.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+        if is_identifier_chunk(chunk, raw_chunks.len()) {
+            has_identifier = true;
+        }
         if trimmed.contains('_') {
             let parts: Vec<String> = trimmed
                 .split(|c: char| !c.is_alphanumeric())
@@ -1174,7 +1262,24 @@ fn parse_user_query(raw: &str) -> ParsedQuery {
         .filter(|w| w.chars().count() > 1)
         .cloned()
         .collect();
-    let tokens = if !long_words.is_empty() {
+    let content_words: Vec<String> = long_words
+        .iter()
+        .filter(|w| !is_query_stopword(w))
+        .cloned()
+        .collect();
+    let had_stopwords = content_words.len() < long_words.len();
+    let starts_question = raw_chunks.first().is_some_and(|first| {
+        matches!(
+            first.to_ascii_lowercase().as_str(),
+            "how" | "what" | "why" | "who" | "where" | "when" | "which" | "can" | "does" | "do"
+        )
+    });
+    let tokens = if !content_words.is_empty() {
+        let mut t = content_words;
+        t.sort();
+        t.dedup();
+        t
+    } else if !long_words.is_empty() {
         long_words.sort();
         long_words.dedup();
         long_words
@@ -1187,7 +1292,105 @@ fn parse_user_query(raw: &str) -> ParsedQuery {
     };
     phrases.sort();
     phrases.dedup();
-    ParsedQuery { phrases, tokens }
+    // Long natural-language questions (e.g. "how do static websites get hosted on
+    // teammesh.io") should stay conceptual unless explicitly quoted.
+    let exact_or_identifier = has_quoted_phrase || (has_identifier && raw_chunks.len() <= 3);
+    let natural_language = !has_quoted_phrase
+        && (starts_question || raw_chunks.len() >= 6 || (had_stopwords && raw_chunks.len() >= 4));
+    ParsedQuery {
+        phrases,
+        tokens,
+        exact_or_identifier,
+        natural_language,
+    }
+}
+
+/// High-frequency English function words omitted from unquoted FTS5/metadata
+/// tokens when content words are present (never stripped inside `"..."` phrases).
+fn is_query_stopword(word: &str) -> bool {
+    matches!(
+        word,
+        "an" | "and"
+            | "are"
+            | "as"
+            | "at"
+            | "be"
+            | "being"
+            | "by"
+            | "can"
+            | "do"
+            | "does"
+            | "for"
+            | "from"
+            | "get"
+            | "has"
+            | "have"
+            | "how"
+            | "if"
+            | "in"
+            | "into"
+            | "is"
+            | "it"
+            | "its"
+            | "of"
+            | "on"
+            | "or"
+            | "our"
+            | "that"
+            | "the"
+            | "their"
+            | "them"
+            | "they"
+            | "this"
+            | "to"
+            | "we"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "who"
+            | "why"
+            | "with"
+    )
+}
+
+/// True when `chunk` looks like a code identifier, config key, filename, or CLI
+/// flag (`CamelCase`, `snake_case`, `foo.toml`, `a::b`, `--flag`, `ALLCAPS_ID`).
+fn is_identifier_chunk(chunk: &str, total_words: usize) -> bool {
+    let trimmed =
+        chunk.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '`'));
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('_') && trimmed.chars().any(char::is_alphanumeric) {
+        return true;
+    }
+    // True CamelCase / PascalCase: a lowercase letter followed by an uppercase
+    // letter (e.g. `FileProviderExt`, `KbHub`), avoiding false positives on
+    // common acronyms like `OAuth`.
+    let has_camel_transition = trimmed
+        .chars()
+        .zip(trimmed.chars().skip(1))
+        .any(|(a, b)| a.is_lowercase() && b.is_uppercase());
+    if has_camel_transition {
+        return true;
+    }
+    // Short symbol/file/path/flag queries (e.g. `kbx.toml`, `a/b.rs`, `--hybrid`, `kb::tests`).
+    if total_words <= 3
+        && (trimmed.starts_with("--")
+            || trimmed.contains("::")
+            || trimmed.contains('/')
+            || (trimmed.contains('.')
+                && trimmed.chars().next().is_some_and(char::is_alphanumeric)
+                && trimmed.chars().last().is_some_and(char::is_alphanumeric)))
+    {
+        return true;
+    }
+    // Single-word ALL_CAPS acronym/constant of length >= 4 (e.g. `SQLITE`, `BM25`).
+    total_words == 1
+        && trimmed.chars().count() >= 4
+        && trimmed.chars().any(|c| c.is_ascii_uppercase())
+        && !trimmed.chars().any(char::is_lowercase)
 }
 
 fn field_match_score(
@@ -1305,5 +1508,51 @@ mod tests {
     #[test]
     fn a_query_with_no_words_is_none() {
         assert_eq!(match_query("a ! ?"), None);
+    }
+
+    #[test]
+    fn exact_query_detector_separates_identifiers_from_natural_language() {
+        use super::BuiltinSearch;
+        assert!(BuiltinSearch::is_exact_query("FileProviderExt"));
+        assert!(BuiltinSearch::is_exact_query("SERVE_MARKER_B"));
+        assert!(BuiltinSearch::is_exact_query("\"sync engine\""));
+        assert!(BuiltinSearch::is_exact_query("kbx.toml"));
+        assert!(BuiltinSearch::is_exact_query("kb::tests"));
+        assert!(BuiltinSearch::is_exact_query("--keyword-only"));
+        assert!(!BuiltinSearch::is_exact_query(
+            "Go Rust condition parser parity"
+        ));
+        assert!(!BuiltinSearch::is_exact_query(
+            "how do we isolate AI agents running on Windows without containers"
+        ));
+        assert!(!BuiltinSearch::is_exact_query(
+            "how do static websites get published and hosted on teammesh.io"
+        ));
+    }
+
+    #[test]
+    fn parse_user_query_strips_stopwords_but_preserves_quotes_and_stopword_only() {
+        use super::parse_user_query;
+
+        let nl = parse_user_query("how do we isolate AI agents on Windows");
+        assert!(nl.natural_language);
+        assert!(!nl.exact_or_identifier);
+        assert!(nl.tokens.contains(&"isolate".to_string()));
+        assert!(nl.tokens.contains(&"windows".to_string()));
+        assert!(!nl.tokens.contains(&"how".to_string()));
+        assert!(!nl.tokens.contains(&"we".to_string()));
+        assert!(!nl.tokens.contains(&"on".to_string()));
+
+        // Quoted phrases retain stopwords verbatim and stay exact.
+        let quoted = parse_user_query("\"how do we\"");
+        assert!(quoted.exact_or_identifier);
+        assert!(!quoted.natural_language);
+        assert_eq!(quoted.phrases, vec!["how do we".to_string()]);
+
+        // A query consisting solely of stopwords falls back to keeping them
+        // instead of producing an empty query.
+        let only_stops = parse_user_query("to be or not");
+        assert!(!only_stops.tokens.is_empty());
+        assert!(only_stops.tokens.contains(&"not".to_string()));
     }
 }

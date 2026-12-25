@@ -168,12 +168,28 @@ enum Command {
         /// Restrict results to notes in this top-level scope folder.
         #[arg(long, value_name = "SCOPE")]
         scope: Option<String>,
-        /// Keyword-only search (default; never loads the embedding model).
-        #[arg(long, conflicts_with = "hybrid")]
+        /// Keyword-only search (never loads the embedding model).
+        #[arg(long, conflicts_with_all = ["hybrid", "auto"])]
         keyword_only: bool,
-        /// Fuse keyword results with local vector embeddings when available.
-        #[arg(long, conflicts_with = "keyword_only")]
+        /// Adaptive mode (default): keyword-first on exact/identifier queries and
+        /// vaults without vectors; blends cached local embeddings on conceptual queries.
+        #[arg(long, conflicts_with_all = ["keyword_only", "hybrid"])]
+        auto: bool,
+        /// Always fuse keyword results with local vector embeddings when available.
+        #[arg(long, conflicts_with_all = ["keyword_only", "auto"])]
         hybrid: bool,
+    },
+    /// Incrementally embed unembedded markdown sections for local semantic search.
+    Embed {
+        /// Time budget in seconds for this incremental embedding pass.
+        #[arg(long, default_value_t = 30.0, value_parser = parse_minutes)]
+        seconds: f64,
+        /// Download the local embedding model (~134 MB) if not cached yet.
+        #[arg(long)]
+        download: bool,
+        /// Print structured JSON output.
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect configured clusters in a multi-cluster root folder.
     Clusters {
@@ -626,17 +642,31 @@ fn main() -> ExitCode {
             class,
             scope,
             keyword_only,
+            auto: _,
             hybrid,
-        } => search_cmd::run(search_cmd::Options {
-            query,
+        } => {
+            let mode = if keyword_only {
+                kbx_gen::SearchMode::Keyword
+            } else if hybrid {
+                kbx_gen::SearchMode::Hybrid
+            } else {
+                kbx_gen::SearchMode::Auto
+            };
+            search_cmd::run(search_cmd::Options {
+                query,
+                json,
+                limit,
+                path,
+                class,
+                scope,
+                mode,
+            })
+        }
+        Command::Embed {
+            seconds,
+            download,
             json,
-            limit,
-            path,
-            class,
-            scope,
-            keyword_only,
-            hybrid,
-        }),
+        } => run_embed(seconds, download, json),
         Command::Clusters {
             action: ClustersAction::List { json },
         } => run_clusters_list(json),
@@ -966,6 +996,93 @@ fn run_clusters_list(json_out: bool) -> Result<ExitCode, Box<dyn Error>> {
             info.relative_path,
             info.state_dir.display(),
             count
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_embed(seconds: f64, download: bool, json_out: bool) -> Result<ExitCode, Box<dyn Error>> {
+    let project = discover_project()?;
+    if !project.graph.is_file() {
+        return Err("the vault has no index yet; run `kbx index`".into());
+    }
+    let graph = Graph::open_read_only(&project.graph)?;
+    builtin::sync_keywords(&project, &graph)?;
+    let (embedded_before, total_sections) = builtin::vector_counts(&project)?;
+    let unembedded_before = total_sections.saturating_sub(embedded_before);
+    let mut model_present = kbx_gen::MODEL.is_present();
+    if unembedded_before == 0 {
+        if download && !model_present {
+            let _ = builtin::load_model_quiet()?;
+            model_present = kbx_gen::MODEL.is_present();
+        }
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "cluster": project.cluster,
+                    "embedded": 0,
+                    "unembedded": 0,
+                    "embedded_sections": embedded_before,
+                    "total_sections": total_sections,
+                    "model_present": model_present,
+                }))?
+            );
+        } else {
+            println!(
+                "all {total_sections} sections already embedded (model_present={model_present})"
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let embedder = if model_present {
+        builtin::load_model_if_present()?
+    } else if download {
+        Some(builtin::load_model_quiet()?)
+    } else {
+        None
+    };
+
+    let Some(model) = embedder else {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "cluster": project.cluster,
+                    "embedded": 0,
+                    "unembedded": unembedded_before,
+                    "embedded_sections": embedded_before,
+                    "total_sections": total_sections,
+                    "model_present": false,
+                }))?
+            );
+        } else {
+            eprintln!(
+                "embedding model not cached locally ({unembedded_before} sections unembedded); pass `--download` to fetch it once"
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+
+    let synced = builtin::embed_slice(&project, &graph, model.as_ref(), seconds)?;
+    let (embedded_after, total_after) = builtin::vector_counts(&project)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "cluster": project.cluster,
+                "embedded": synced.embedded,
+                "unembedded": synced.unembedded,
+                "embedded_sections": embedded_after,
+                "total_sections": total_after,
+                "model_present": true,
+            }))?
+        );
+    } else {
+        println!(
+            "embedded {} sections ({}/{} complete, {} remaining)",
+            synced.embedded, embedded_after, total_after, synced.unembedded
         );
     }
     Ok(ExitCode::SUCCESS)
