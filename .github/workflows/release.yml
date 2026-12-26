@@ -356,7 +356,7 @@ jobs:
           cache_dir="$HOME/.cache/kbx/release-target"
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
           mkdir -p "$HOME/.cache"
-          # `cargo package --workspace` builds a local overlay registry under
+          # Workspace packaging builds a local overlay registry under
           # $CARGO_TARGET_DIR/package/tmp-registry and unpacks workspace crates
           # into $CARGO_HOME/registry/src/-<hash>/. On a persistent runner with
           # a fixed target dir, Cargo skips re-unpacking when an earlier dry run
