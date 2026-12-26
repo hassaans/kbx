@@ -358,15 +358,19 @@ jobs:
           mkdir -p "$HOME/.cache"
           # Workspace packaging builds a local overlay registry under
           # $CARGO_TARGET_DIR/package/tmp-registry and unpacks workspace crates
-          # into $CARGO_HOME/registry/src/-<hash>/. On a persistent runner with
-          # a fixed target dir, Cargo skips re-unpacking when an earlier dry run
-          # already populated the same unreleased version unless we clear it.
+          # into $CARGO_HOME/registry/src/-<hash>/. With a persistent target dir,
+          # Cargo skips re-unpacking AND reuses compiled artifacts under
+          # $CARGO_TARGET_DIR/debug/build/kbx* (Rust 1.100+ build-dir layout) and
+          # debug/{deps,.fingerprint,incremental} when an unreleased version
+          # changes between runs, so purge all kbx workspace artifacts first.
           rm -rf "$cache_dir/package" \
-            "$cache_dir"/debug/deps/libkbx* \
-            "$cache_dir"/debug/deps/kbx-* \
-            "$cache_dir"/debug/.fingerprint/kbx* \
             "$cargo_home"/registry/src/-*/kbx-* \
             "$cargo_home"/registry/cache/-*/kbx-*
+          if [ -d "$cache_dir/debug" ]; then
+            find "$cache_dir/debug" -maxdepth 2 \
+              \( -name 'kbx' -o -name 'kbx[-_]*' -o -name 'libkbx*' \) \
+              -prune -exec rm -rf {} +
+          fi
           avail_kb=$(df -Pk "$HOME/.cache" | awk 'NR==2 {print $4}')
           if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 6291456 ]; then
             echo "Low free space on $HOME/.cache (${avail_kb} KB); pruning kbx debug caches."
@@ -379,10 +383,16 @@ jobs:
       - name: Clean unpacked crate verification tree
         if: always()
         run: |
+          cache_dir="$HOME/.cache/kbx/release-target"
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-          rm -rf "$HOME/.cache/kbx/release-target/package" \
+          rm -rf "$cache_dir/package" \
             "$cargo_home"/registry/src/-*/kbx-* \
             "$cargo_home"/registry/cache/-*/kbx-*
+          if [ -d "$cache_dir/debug" ]; then
+            find "$cache_dir/debug" -maxdepth 2 \
+              \( -name 'kbx' -o -name 'kbx[-_]*' -o -name 'libkbx*' \) \
+              -prune -exec rm -rf {} +
+          fi
 
   github-release:
     needs: [preflight, build, pack, package-crates]
