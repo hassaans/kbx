@@ -28,6 +28,11 @@ if [[ -n $mode ]]; then
   exit 0
 fi
 
+if [[ ${GITHUB_ACTIONS:-} != true || ${GITHUB_EVENT_NAME:-} != push || ${GITHUB_REF:-} != refs/tags/v* ]]; then
+  echo "publish-npm: releases are only allowed in GitHub Actions on a v* tag push (got GITHUB_ACTIONS=${GITHUB_ACTIONS:-}, GITHUB_EVENT_NAME=${GITHUB_EVENT_NAME:-}, GITHUB_REF=${GITHUB_REF:-})" >&2
+  exit 1
+fi
+
 errors=$(mktemp)
 trap 'rm -f "$errors"' EXIT
 

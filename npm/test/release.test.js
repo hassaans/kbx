@@ -45,6 +45,9 @@ function run(t, script, args, { tools = {}, env = {}, scripts = SCRIPTS, cwd, in
       CARGO_REGISTRY_TOKEN: 'placeholder',
       NODE_AUTH_TOKEN: 'placeholder',
       KBX_CRATE_POLL_SECONDS: '0',
+      GITHUB_ACTIONS: 'true',
+      GITHUB_EVENT_NAME: 'push',
+      GITHUB_REF: 'refs/tags/v1.2.3',
       ...env,
     },
   });
