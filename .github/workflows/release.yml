@@ -354,8 +354,19 @@ jobs:
       - name: Persistent local Cargo cache
         run: |
           cache_dir="$HOME/.cache/kbx/release-target"
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
           mkdir -p "$HOME/.cache"
-          rm -rf "$cache_dir/package"
+          # `cargo package --workspace` builds a local overlay registry under
+          # $CARGO_TARGET_DIR/package/tmp-registry and unpacks workspace crates
+          # into $CARGO_HOME/registry/src/-<hash>/. On a persistent runner with
+          # a fixed target dir, Cargo skips re-unpacking when an earlier dry run
+          # already populated the same unreleased version unless we clear it.
+          rm -rf "$cache_dir/package" \
+            "$cache_dir"/debug/deps/libkbx* \
+            "$cache_dir"/debug/deps/kbx-* \
+            "$cache_dir"/debug/.fingerprint/kbx* \
+            "$cargo_home"/registry/src/-*/kbx-* \
+            "$cargo_home"/registry/cache/-*/kbx-*
           avail_kb=$(df -Pk "$HOME/.cache" | awk 'NR==2 {print $4}')
           if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 6291456 ]; then
             echo "Low free space on $HOME/.cache (${avail_kb} KB); pruning kbx debug caches."
@@ -367,7 +378,11 @@ jobs:
       - run: cargo package --workspace --locked
       - name: Clean unpacked crate verification tree
         if: always()
-        run: rm -rf "$HOME/.cache/kbx/release-target/package"
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rm -rf "$HOME/.cache/kbx/release-target/package" \
+            "$cargo_home"/registry/src/-*/kbx-* \
+            "$cargo_home"/registry/cache/-*/kbx-*
 
   github-release:
     needs: [preflight, build, pack, package-crates]
