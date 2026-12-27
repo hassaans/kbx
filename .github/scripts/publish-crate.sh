@@ -8,6 +8,11 @@ usage="usage: publish-crate.sh <crate> <version>"
 crate=${1:?$usage}
 version=${2:?$usage}
 
+if [[ ${GITHUB_ACTIONS:-} != true || ${GITHUB_EVENT_NAME:-} != push || ${GITHUB_REF:-} != refs/tags/v* ]]; then
+  echo "publish-crate: releases are only allowed in GitHub Actions on a v* tag push (got GITHUB_ACTIONS=${GITHUB_ACTIONS:-}, GITHUB_EVENT_NAME=${GITHUB_EVENT_NAME:-}, GITHUB_REF=${GITHUB_REF:-})" >&2
+  exit 1
+fi
+
 attempts=${KBX_CRATE_POLL_ATTEMPTS:-60}
 delay=${KBX_CRATE_POLL_SECONDS:-5}
 
