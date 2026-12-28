@@ -9,6 +9,9 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use kbx_core::{
     Graph, IndexOptions, Ontology, Project, ProjectOverrides, import_shared_state, index_vault,
@@ -201,14 +204,18 @@ struct Server {
     clusters: HashMap<String, WarmCluster>,
     default_cluster: Option<String>,
     embedder: Option<Box<dyn Embedder>>,
+    last_embed_used: Option<Instant>,
+    embed_idle_ttl: Option<Duration>,
 }
 
 impl Server {
-    fn new(preload: bool) -> Result<Server, Box<dyn Error>> {
+    fn new(preload: bool, embed_idle_ttl: Option<Duration>) -> Result<Server, Box<dyn Error>> {
         let mut server = Server {
             clusters: HashMap::new(),
             default_cluster: None,
             embedder: None,
+            last_embed_used: None,
+            embed_idle_ttl,
         };
 
         let cwd = env::current_dir()?;
@@ -291,7 +298,40 @@ impl Server {
                 self.embedder = Some(model);
             }
         }
+        if self.embedder.is_some() {
+            self.last_embed_used = Some(Instant::now());
+        }
         Ok(self.embedder.as_deref())
+    }
+
+    /// Drops the resident embedding model once it has sat unused for
+    /// `embed_idle_ttl` and returns freed allocator pages to the OS.
+    fn maybe_unload_idle_embedder(&mut self, now: Instant) -> bool {
+        let Some(ttl) = self.embed_idle_ttl else {
+            return false;
+        };
+        if self.embedder.is_none() {
+            return false;
+        }
+        let idle = self
+            .last_embed_used
+            .is_none_or(|used| now.saturating_duration_since(used) >= ttl);
+        if !idle {
+            return false;
+        }
+        self.embedder = None;
+        self.last_embed_used = None;
+        reclaim_allocator_memory();
+        true
+    }
+
+    fn time_until_embedder_idle(&self, now: Instant) -> Option<Duration> {
+        self.embedder.as_ref()?;
+        let ttl = self.embed_idle_ttl?;
+        let elapsed = self
+            .last_embed_used
+            .map_or(ttl, |used| now.saturating_duration_since(used));
+        Some(ttl.saturating_sub(elapsed))
     }
 
     fn handle(&mut self, req: Request) -> (Value, bool) {
@@ -304,6 +344,7 @@ impl Server {
                     "status": "ok",
                     "version": env!("CARGO_PKG_VERSION"),
                     "clusters": names,
+                    "embedder_loaded": self.embedder.is_some(),
                 }))
             }
             "clusters" => {
@@ -493,13 +534,19 @@ impl Server {
         };
 
         let max_seconds = if p.max_seconds.is_finite() && p.max_seconds > 0.0 {
-            p.max_seconds.clamp(0.5, 300.0)
+            p.max_seconds.clamp(0.1, 300.0)
         } else {
             5.0
         };
         let synced = builtin::embed_slice(&project, &graph, model, max_seconds)
             .map_err(|e| format!("embed: {e}"))?;
         drop(graph);
+        if synced.embedded > 0 {
+            self.last_embed_used = Some(Instant::now());
+            // Batch forward passes allocate large temporary attention/FFN buffers
+            // that system allocators retain as dirty empty regions unless purged.
+            reclaim_allocator_memory();
+        }
 
         let (embedded_after, total_after) =
             builtin::vector_counts(&project).map_err(|e| format!("vector counts: {e}"))?;
@@ -683,17 +730,61 @@ impl Server {
     }
 }
 
-pub fn run(preload: bool) -> Result<ExitCode, Box<dyn Error>> {
-    let mut server = Server::new(preload)?;
-    let stdin = io::stdin();
+pub fn run(preload: bool, embed_idle_secs: u64) -> Result<ExitCode, Box<dyn Error>> {
+    let idle_ttl = (embed_idle_secs > 0).then(|| Duration::from_secs(embed_idle_secs));
+    let mut server = Server::new(preload, idle_ttl)?;
+    let (tx, rx) = mpsc::channel::<io::Result<String>>();
+    thread::Builder::new()
+        .name("kbx-serve-stdin".to_string())
+        .spawn(move || {
+            let stdin = io::stdin();
+            let mut reader = BufReader::new(stdin.lock());
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        })?;
+
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    for line in BufReader::new(stdin.lock()).lines() {
+    loop {
+        let next = match server.time_until_embedder_idle(Instant::now()) {
+            Some(wait) if wait.is_zero() => {
+                server.maybe_unload_idle_embedder(Instant::now());
+                continue;
+            }
+            Some(wait) => match rx.recv_timeout(wait) {
+                Ok(line) => Some(line),
+                Err(RecvTimeoutError::Timeout) => {
+                    server.maybe_unload_idle_embedder(Instant::now());
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => None,
+            },
+            // When the embedder is already unloaded (or TTL disabled), block
+            // completely with zero timer wakeups.
+            None => rx.recv().ok(),
+        };
+        let Some(line) = next else {
+            break;
+        };
         let line = line?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
+        server.maybe_unload_idle_embedder(Instant::now());
         let (reply, should_exit) = match serde_json::from_str::<Request>(trimmed) {
             Ok(req) => server.handle(req),
             Err(error) => (
@@ -713,6 +804,34 @@ pub fn run(preload: bool) -> Result<ExitCode, Box<dyn Error>> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Hint the platform allocator to return freed large/empty heap pages back to
+/// the operating system immediately (especially after Candle BERT batch passes
+/// or after dropping the idle embedding model).
+fn reclaim_allocator_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: Passing NULL requests pressure relief across all default
+        // zones and usize::MAX asks libmalloc to purge as many empty regions as
+        // possible back to the kernel.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), usize::MAX);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is glibc's thread-safe heap-shrink hint.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
 }
 
 fn data_version(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {

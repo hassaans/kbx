@@ -34,6 +34,25 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 /// Sections embedded per transaction, so that stopping loses only this many.
 const EMBED_BATCH: usize = 64;
+/// Smaller batch size used when embedding under a short interactive/background
+/// deadline (`<= 2s`) so slices stop promptly without blocking queued searches.
+const EMBED_BATCH_SHORT: usize = 8;
+/// Medium batch size used when embedding under a moderate deadline (`<= 5s`).
+const EMBED_BATCH_MEDIUM: usize = 16;
+
+fn embed_batch_size(deadline: Option<Instant>, now: Instant) -> usize {
+    let Some(limit) = deadline else {
+        return EMBED_BATCH;
+    };
+    let remaining = limit.saturating_duration_since(now);
+    if remaining <= Duration::from_secs(2) {
+        EMBED_BATCH_SHORT
+    } else if remaining <= Duration::from_secs(5) {
+        EMBED_BATCH_MEDIUM
+    } else {
+        EMBED_BATCH
+    }
+}
 
 /// Rows taken from each ranking before they're fused.
 const POOL: usize = 200;
@@ -378,9 +397,10 @@ impl SearchIndex {
             rows.collect::<rusqlite::Result<_>>()?
         };
 
+        let batch_size = embed_batch_size(deadline, Instant::now());
         let mut done = 0;
-        let mut batch_texts: Vec<String> = Vec::with_capacity(EMBED_BATCH);
-        for ids in missing_ids.chunks(EMBED_BATCH) {
+        let mut batch_texts: Vec<String> = Vec::with_capacity(batch_size);
+        for ids in missing_ids.chunks(batch_size) {
             if done > 0 && deadline.is_some_and(|limit| Instant::now() >= limit) {
                 break;
             }
@@ -1554,5 +1574,31 @@ mod tests {
         let only_stops = parse_user_query("to be or not");
         assert!(!only_stops.tokens.is_empty());
         assert!(only_stops.tokens.contains(&"not".to_string()));
+    }
+
+    #[test]
+    fn embed_batch_size_shrinks_for_short_background_deadlines() {
+        use std::time::{Duration, Instant};
+
+        use super::{EMBED_BATCH, EMBED_BATCH_MEDIUM, EMBED_BATCH_SHORT, embed_batch_size};
+
+        let now = Instant::now();
+        assert_eq!(embed_batch_size(None, now), EMBED_BATCH);
+        assert_eq!(
+            embed_batch_size(Some(now + Duration::from_millis(500)), now),
+            EMBED_BATCH_SHORT
+        );
+        assert_eq!(
+            embed_batch_size(Some(now + Duration::from_secs(2)), now),
+            EMBED_BATCH_SHORT
+        );
+        assert_eq!(
+            embed_batch_size(Some(now + Duration::from_secs(4)), now),
+            EMBED_BATCH_MEDIUM
+        );
+        assert_eq!(
+            embed_batch_size(Some(now + Duration::from_secs(30)), now),
+            EMBED_BATCH
+        );
     }
 }
