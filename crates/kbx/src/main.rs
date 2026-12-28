@@ -210,6 +210,11 @@ enum Command {
         /// Preload discovered clusters into warm memory on startup.
         #[arg(long)]
         preload: bool,
+        /// Unload the local embedding model after this many idle seconds to
+        /// reclaim RAM (reloads transparently on the next hybrid/embed request;
+        /// 0 keeps the model loaded permanently; also `KBX_EMBED_IDLE_SECS`, default 300).
+        #[arg(long, value_name = "SECS")]
+        embed_idle_secs: Option<u64>,
     },
     /// Check notes against the ontology. Exits 1 if there are errors.
     #[command(after_help = LINT_CODES)]
@@ -671,7 +676,19 @@ fn main() -> ExitCode {
             action: ClustersAction::List { json },
         } => run_clusters_list(json),
         Command::SyncShared { pull, push } => run_sync_shared(pull, push),
-        Command::Serve { preload } => serve::run(preload),
+        Command::Serve {
+            preload,
+            embed_idle_secs,
+        } => {
+            let idle_secs = embed_idle_secs
+                .or_else(|| {
+                    env::var("KBX_EMBED_IDLE_SECS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(300);
+            serve::run(preload, idle_secs)
+        }
         Command::Lint {
             format,
             strict,

@@ -1061,3 +1061,105 @@ fn serve_embed_rpc_and_auto_mode_switch_cleanly_between_keyword_and_hybrid() {
     assert_eq!(cli_json["unembedded"], 0, "{cli_json}");
     assert_eq!(cli_json["model_present"], true, "{cli_json}");
 }
+
+#[test]
+fn serve_unloads_idle_embedder_and_reloads_on_next_hybrid_query() {
+    use std::time::Duration;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let vault = root.join("org");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(
+        vault.join("auth.md"),
+        "---\nid: AUTH-1\ntype: Note\ntitle: Credential Rotation\n---\nBearer session credentials expire every hour and refresh via token rotation.\n",
+    )
+    .unwrap();
+
+    let empty_cache = TempDir::new().unwrap();
+    let empty_str = empty_cache.path().to_str().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kbx"))
+        .current_dir(root)
+        .env("HOME", empty_str)
+        .env("XDG_CACHE_HOME", empty_str)
+        .env("KBX_MODEL_DIR", TINY_MODEL)
+        .env("KBX_MODEL_URL", CLOSED_PORT)
+        .args(["serve", "--embed-idle-secs", "1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut send = |req: Value| -> Value {
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+
+        let p0 = send(json!({ "id": 1, "method": "ping" }));
+        assert_eq!(p0["result"]["embedder_loaded"], false, "{p0}");
+
+        let reg = send(json!({
+            "id": 2,
+            "method": "register",
+            "params": { "name": "org", "root": vault, "state_dir": state_dir }
+        }));
+        assert_eq!(reg["ok"], true, "{reg}");
+        let idx = send(json!({ "id": 3, "method": "index", "params": { "cluster": "org" } }));
+        assert_eq!(idx["ok"], true, "{idx}");
+
+        // Short 0.2s embed slice succeeds and loads the embedder.
+        let emb = send(json!({
+            "id": 4,
+            "method": "embed",
+            "params": { "cluster": "org", "max_seconds": 0.2, "download": false }
+        }));
+        assert_eq!(emb["ok"], true, "{emb}");
+        assert_eq!(emb["result"]["unembedded"], 0, "{emb}");
+
+        let p1 = send(json!({ "id": 5, "method": "ping" }));
+        assert_eq!(p1["result"]["embedder_loaded"], true, "{p1}");
+
+        // Wait past the 1s idle TTL with zero traffic -> embedder unloads automatically.
+        std::thread::sleep(Duration::from_millis(1300));
+        let p2 = send(json!({ "id": 6, "method": "ping" }));
+        assert_eq!(
+            p2["result"]["embedder_loaded"], false,
+            "idle embedder should unload after TTL: {p2}"
+        );
+
+        // Pure keyword search must NOT reload the embedder.
+        let kw = send(json!({
+            "id": 7,
+            "method": "search",
+            "params": { "cluster": "org", "query": "Credential Rotation", "mode": "keyword" }
+        }));
+        assert_eq!(kw["ok"], true, "{kw}");
+        let p3 = send(json!({ "id": 8, "method": "ping" }));
+        assert_eq!(
+            p3["result"]["embedder_loaded"], false,
+            "keyword search must keep embedder unloaded: {p3}"
+        );
+
+        // Conceptual query transparently reloads the embedder and serves hybrid hits.
+        let hyb = send(json!({
+            "id": 9,
+            "method": "search",
+            "params": { "cluster": "org", "query": "how do bearer credentials refresh", "mode": "auto" }
+        }));
+        assert_eq!(hyb["ok"], true, "{hyb}");
+        assert_eq!(hyb["result"]["mode"], "hybrid", "{hyb}");
+        assert_eq!(hyb["result"]["hits"][0]["path"], "auth.md", "{hyb}");
+        let p4 = send(json!({ "id": 10, "method": "ping" }));
+        assert_eq!(p4["result"]["embedder_loaded"], true, "{p4}");
+
+        let _ = send(json!({ "id": 11, "method": "shutdown" }));
+    }
+    assert!(child.wait().unwrap().success());
+}

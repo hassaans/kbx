@@ -198,9 +198,9 @@ fn sync_with_deadline_commits_completed_batches_and_resumes_cleanly() {
         batches: Arc::clone(&batches),
     };
 
-    // Run 1: generous pre-embed window (800ms) so slow CI SQLite I/O never
-    // expires before batch 1 starts, while the fake embedder sleeps just past
-    // the deadline -> commits batch 1 (64 sections), stops before batch 2!
+    // Run 1: short 800ms deadline uses small 8-section batches so background
+    // slices stop promptly without blocking queued searches -> commits batch 1
+    // (8 sections) and stops before batch 2!
     let deadline1 = Instant::now() + Duration::from_millis(800);
     *sleep_past.lock().unwrap() = Some(deadline1);
     let r1 = index
@@ -212,15 +212,15 @@ fn sync_with_deadline_commits_completed_batches_and_resumes_cleanly() {
             &mut |_, _| {},
         )
         .unwrap();
-    assert_eq!(r1.embedded, 64);
-    assert_eq!(r1.unembedded, 86);
+    assert_eq!(r1.embedded, 8);
+    assert_eq!(r1.unembedded, 142);
     assert_eq!(*batches.lock().unwrap(), 1);
-    assert_eq!(index.vectors("fake-embed-v1").unwrap(), (64, 150));
+    assert_eq!(index.vectors("fake-embed-v1").unwrap(), (8, 150));
 
     // Run 2: reopen from disk to confirm durable commit, then embed batch 2!
     drop(index);
     let index2 = SearchIndex::open(&idx_path).unwrap();
-    assert_eq!(index2.vectors("fake-embed-v1").unwrap(), (64, 150));
+    assert_eq!(index2.vectors("fake-embed-v1").unwrap(), (8, 150));
     let deadline2 = Instant::now() + Duration::from_millis(800);
     *sleep_past.lock().unwrap() = Some(deadline2);
     let r2 = index2
@@ -232,16 +232,16 @@ fn sync_with_deadline_commits_completed_batches_and_resumes_cleanly() {
             &mut |_, _| {},
         )
         .unwrap();
-    assert_eq!(r2.embedded, 64);
-    assert_eq!(r2.unembedded, 22);
+    assert_eq!(r2.embedded, 8);
+    assert_eq!(r2.unembedded, 134);
     assert_eq!(*batches.lock().unwrap(), 2);
 
-    // Run 3: finish remaining 22 sections with no deadline.
+    // Run 3: finish remaining 134 sections with no deadline (full 64-section batches).
     *sleep_past.lock().unwrap() = None;
     let r3 = index2
         .sync_with_deadline(&graph, dir.path(), Some(&embedder), None, &mut |_, _| {})
         .unwrap();
-    assert_eq!(r3.embedded, 22);
+    assert_eq!(r3.embedded, 134);
     assert_eq!(r3.unembedded, 0);
     assert_eq!(index2.vectors("fake-embed-v1").unwrap(), (150, 150));
 }
